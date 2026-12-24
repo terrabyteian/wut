@@ -263,7 +263,7 @@ impl Collector {
         let mut readable = Set::default();
         let mut all = std::mem::take(&mut self.known);
         let now = Instant::now();
-        for k in buf[..len].chunks_exact(kinfo::SIZE) {
+        for k in buf[..len].as_chunks::<{ kinfo::SIZE }>().0 {
             let key = ProcKey {
                 pid: i32_at(k, kinfo::PID),
                 start_us: start_us(k),
