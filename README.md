@@ -28,6 +28,7 @@ The Linux binaries need glibc, so on Alpine build from source.
 ```sh
 wut                        # live, 4 refreshes per second
 wut --interval 100         # faster
+wut -t                     # start with temperatures
 wut --once                 # one plain-text report, for scripts
 ```
 
@@ -48,9 +49,29 @@ wut --once                 # one plain-text report, for scripts
 | `/` | filter by name, arguments, user or pid |
 | `c` `m` `d` | rank by CPU, memory, disk |
 | `a` | one row per app, or per process |
+| `t` | temperatures, and back |
 | `space` | pause |
 | `+` `-` | refresh faster, slower |
 | `?` | help |
+
+## Temperatures
+
+`t` swaps the list of apps for a list of parts: CPU, graphics card, drives,
+battery and whatever else the machine reports. Each has its temperature now, the
+lowest and highest since wut started, its limit, what it draws, and the last four
+minutes as a graph. That is the sensor closest to its own limit, or where none has a
+limit, the hottest. `enter` shows every sensor of a part, `r` starts lowest and
+highest again. Fans are listed beside them, and so are the apps that keep the CPU
+busy, since that is usually why it is warm.
+
+A part near the limit it reports also shows up in the top line of the usage screen.
+
+- **macOS** reports everything but limits. Apple does not say which core a sensor
+  sits on, so its sensors have the names the hardware gives them.
+- **Linux** shows what the drivers publish in `/sys/class/hwmon`, and NVIDIA cards
+  through the library that comes with their driver. What the CPU draws needs root.
+  Spinning disks are only asked while the temperatures are on screen, as asking can
+  keep them from spinning down.
 
 ## What the numbers mean
 
@@ -75,7 +96,7 @@ disk use stays unknown. Their memory comes from a background `top` every ten
 seconds.
 
 **Linux** hides only the disk use of other users' processes. GPU load is shown
-where the driver publishes it in `/sys`, which is AMD only.
+for AMD, and for NVIDIA with its own driver; Intel's needs root.
 
 ## Cost
 

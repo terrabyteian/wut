@@ -233,6 +233,7 @@ impl Registry {
             Some(Gpu {
                 busy: (s.number("Device Utilization %")? as f64 / 100.0).min(1.0),
                 memory: s.number("In use system memory").unwrap_or(0),
+                memory_total: None,
             })
         })
     }

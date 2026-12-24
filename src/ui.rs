@@ -1,4 +1,4 @@
-//! The one screen. Top to bottom: the answer in words, the machine, then who
+//! The usage pane, and what it shares with the temperature pane (`heat`). Top to bottom: the answer in words, the machine, then who
 //! is responsible, with memory and disk ranked alongside CPU so there is no
 //! need to re-sort to see them.
 //!
@@ -16,11 +16,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget};
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{App, Row, Sort, IDLE};
+use crate::app::{App, Pane, Row, Sort, IDLE};
 use crate::format::{bytes, decimal, duration, percent};
+use crate::heat::degrees;
 use crate::model::{Group, Tone};
 use crate::screen::{columns, put};
 use crate::sys::{Pressure, WORDS};
+
+mod heat;
+use heat::watts;
 
 const APPS: Color = Color::Blue;
 const WIRED: Color = Color::Cyan;
@@ -84,6 +88,13 @@ pub fn draw(f: &mut Buffer, app: &mut App) {
         height: bottom - y,
         ..inner
     };
+    if app.pane == Pane::Heat {
+        heat::draw_pane(f, app, table);
+        if app.help {
+            draw_help(f, app);
+        }
+        return;
+    }
     if app.selected.is_some() && table.height > 4 {
         table.height -= 1;
         put(
@@ -201,7 +212,15 @@ fn push_right(spans: &mut Vec<Span<'static>>, right: Vec<Span<'static>>, width: 
 
 fn title(app: &App, width: usize) -> Line<'static> {
     let mut spans = vec![Span::from(" wut ").reversed().bold(), Span::raw("  ")];
-    for (i, r) in app.view.verdict.iter().enumerate() {
+    let own;
+    let verdict = match app.pane {
+        Pane::Usage => &app.view.verdict,
+        Pane::Heat => {
+            own = app.view.heat.verdict(&app.view.groups);
+            &own
+        }
+    };
+    for (i, r) in verdict.iter().enumerate() {
         let mut text = r.text.clone();
         if i == 0 {
             // The first remark starts the sentence, unless it is a name.
@@ -217,7 +236,7 @@ fn title(app: &App, width: usize) -> Line<'static> {
             Tone::Alarm => Span::from(text).red().bold(),
         });
     }
-    if app.view.verdict.is_empty() {
+    if verdict.is_empty() && app.view.verdict.is_empty() {
         spans.push(Span::styled("measuring…", dim()));
     }
     let up = SystemTime::now()
@@ -319,6 +338,17 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
         v.busy_cores()
     ))]];
     let named = detail >= 60;
+    let warmth = |p: Option<&crate::heat::Part>| {
+        p.map(|p| {
+            let now = p.heat.now;
+            let text = Span::from(format!("  {}", degrees(now)));
+            vec![match load_color(p.strain(now)) {
+                Color::Green => text,
+                color => text.fg(color),
+            }]
+        })
+    };
+    cpu.extend(warmth(v.heat.cpu()));
     for c in &app.host.clusters {
         let gap = if named {
             format!("   {} ", c.name)
@@ -418,18 +448,38 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
     ];
     // Better no line than a load we cannot read.
     if let Some(gpu) = v.gpu {
+        let memory = match gpu.memory_total {
+            Some(all) => format!("{} of {} memory", bytes(gpu.memory), bytes(all)),
+            None => format!("{} of memory in use", bytes(gpu.memory)),
+        };
+        let mut gpu_detail = vec![vec![Span::raw(memory)]];
+        gpu_detail.extend(warmth(v.heat.gpu()));
         all.insert(
             2,
             line(
                 "GPU",
                 full(gpu.busy, vec![(gpu.busy, load_color(gpu.busy))]),
-                vec![vec![Span::raw(format!(
-                    "{} of memory in use",
-                    bytes(gpu.memory)
-                ))]],
+                gpu_detail,
                 past(&v.history.gpu, 1.0, load_color),
             ),
         );
+    }
+    if app.pane == Pane::Heat {
+        // Work is what makes heat, so the two that do it stay in view.
+        all.truncate(if v.gpu.is_some() { 3 } else { 2 });
+        all.remove(1);
+        if let Some(w) = v.heat.watts {
+            let most = v.heat.watts_past.iter().copied().fold(1.0, f64::max);
+            all.push(line(
+                "Power",
+                vec![Span::from(format!("{:>6} ", watts(w))).bold()],
+                vec![vec![Span::styled(
+                    format!("whole machine, peak {}", watts(most)),
+                    dim(),
+                )]],
+                past(&v.heat.watts_past, most, |_| FLOW),
+            ));
+        }
     }
     all
 }
@@ -643,6 +693,7 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
 fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
     let amount = |g: &Group| match by {
         Sort::Disk => g.disk.filter(|d| *d >= 1000.0),
+        Sort::Cpu => g.cpu.filter(|c| *c >= IDLE),
         _ => g.memory.map(|m| m as f64),
     };
     let mut all: Vec<_> = groups
@@ -661,6 +712,7 @@ fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
 fn amount_text(by: Sort, amount: f64) -> String {
     match by {
         Sort::Disk => format!("{}/s", decimal(amount)),
+        Sort::Cpu => percent(amount),
         _ => bytes(amount as u64),
     }
 }
@@ -668,6 +720,7 @@ fn amount_text(by: Sort, amount: f64) -> String {
 fn ranking_title(by: Sort) -> &'static str {
     match by {
         Sort::Disk => "Most disk",
+        Sort::Cpu => "Most CPU",
         _ => "Most memory",
     }
 }
@@ -683,7 +736,7 @@ fn draw_ranking(f: &mut Buffer, groups: &[Group], area: Rect, by: Sort) {
     let width = area.width as usize;
     let name_width = (width / 2).min(26);
     let bar_width = width - name_width - 1 - 10;
-    let color = if by == Sort::Disk { FLOW } else { APPS };
+    let color = if by == Sort::Memory { APPS } else { FLOW };
     if rows.is_empty() {
         let at = Rect {
             y: area.y + 1,
@@ -778,8 +831,19 @@ fn footer(app: &App, width: usize) -> Line<'static> {
     if let Some(n) = app.notice(Instant::now()) {
         return Line::from(Span::from(fit(n, width)).yellow());
     }
-    let keys = [
+    let pause = if app.paused { "resume" } else { "pause" };
+    let heat = [
         ("q", "quit"),
+        ("t", "usage"),
+        ("?", "help"),
+        ("↑↓", "select"),
+        ("enter", "every sensor"),
+        ("r", "reset low and high"),
+        ("space", pause),
+    ];
+    let usage = [
+        ("q", "quit"),
+        ("t", "temperatures"),
         ("?", "help"),
         ("↑↓", "select"),
         ("enter", "open"),
@@ -787,15 +851,19 @@ fn footer(app: &App, width: usize) -> Line<'static> {
         ("/", "filter"),
         ("c m d", "rank by cpu, memory, disk"),
         ("a", if app.flat { "by app" } else { "every process" }),
-        ("space", if app.paused { "resume" } else { "pause" }),
+        ("space", pause),
         ("+ -", "speed"),
     ];
+    let keys = match app.pane {
+        Pane::Usage => &usage[..],
+        Pane::Heat => &heat[..],
+    };
     let mut spans = Vec::new();
     for (key, what) in keys {
         if total(&spans) + columns(key) + columns(what) + 4 > width {
             break;
         }
-        spans.push(Span::from(key).bold());
+        spans.push(Span::from(*key).bold());
         spans.push(Span::styled(format!(" {what}   "), dim()));
     }
     Line::from(spans)
@@ -851,6 +919,29 @@ fn draw_help(f: &mut Buffer, app: &App) {
     let item = |key: &'static str, what: &'static str| {
         Line::from(vec![Span::from(fit(key, 13)).bold(), Span::raw(what)])
     };
+    if app.pane == Pane::Heat {
+        let lines = vec![
+            item("Now", "the sensor closest to its limit, or the hottest one"),
+            item("Low, High", "since wut started, or since you pressed r"),
+            item(
+                "Limit",
+                "where the part slows down or shuts off, if it says",
+            ),
+            item(
+                "Colors",
+                "how close that is; without a limit, what is usual",
+            ),
+            item("Power", "what the part draws"),
+            item("–", "unknown: the system will not say"),
+            Line::default(),
+            item("↑ ↓  j k", "select"),
+            item("enter  ← →", "show or hide every sensor of a part"),
+            item("r", "start low and high again from now"),
+            item("t  tab", "back to who is using what"),
+            item("space", "freeze the screen"),
+        ];
+        return dialog(f, "Help", lines);
+    }
     let mut lines = vec![
         item("100% CPU", "one core kept busy; a program can use several"),
         item("CPU, disk", "averages over the last second"),
@@ -864,6 +955,7 @@ fn draw_help(f: &mut Buffer, app: &App) {
         item("/", "filter by name, arguments, user or pid"),
         item("c  m  d", "rank by CPU, memory or disk"),
         item("a", "one row per app, or per process"),
+        item("t  tab", "temperatures, fans and power"),
         item("space", "freeze the screen"),
         item("+  -", "refresh faster or slower"),
         item("esc", "drop the selection, then the filter"),
@@ -876,7 +968,7 @@ fn draw_help(f: &mut Buffer, app: &App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::app::tests::{host, proc};
     use crate::model::{Remark, View};
@@ -884,7 +976,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use unicode_width::UnicodeWidthStr;
 
-    fn demo() -> App {
+    pub fn demo() -> App {
         let mut a = App::new(host(), 250);
         let mut procs: Vec<_> = (0..60)
             .map(|i| {
@@ -917,6 +1009,7 @@ mod tests {
                 gpu: Some(Gpu {
                     busy: 0.4,
                     memory: 1 << 30,
+                    memory_total: None,
                 }),
                 disk: Some((12e6, 340.0)),
                 net: Some((0.0, 999e6)),
@@ -932,7 +1025,7 @@ mod tests {
         a
     }
 
-    fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
+    pub fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
         let mut b = Buffer::empty(Rect::new(0, 0, w, h));
         draw(&mut b, a);
         (0..h)

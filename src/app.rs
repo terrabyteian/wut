@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fast::{Map, Set};
+use crate::heat::{Heat, Part};
 use crate::model::{group, Group, Proc, View};
 
 use crate::sys::{Host, ProcKey};
@@ -33,6 +34,82 @@ pub enum Sort {
     Cpu,
     Memory,
     Disk,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    /// Who is using what.
+    Usage,
+    /// How hot it all is.
+    Heat,
+}
+
+/// A part in the temperature pane, or one of its sensors.
+pub type HeatKey = (Arc<str>, Option<Arc<str>>);
+
+/// What is selected and opened in the temperature pane. Parts keep their order,
+/// so there is no ranking to hold still.
+#[derive(Default)]
+pub struct HeatList {
+    pub selected: Option<HeatKey>,
+    pub scroll: usize,
+    page: usize,
+    open: Set<Arc<str>>,
+}
+
+impl HeatList {
+    pub fn is_open(&self, part: &Part) -> bool {
+        part.sensors.len() > 1 && self.open.contains(&part.name)
+    }
+
+    /// What there is a line for, top to bottom.
+    pub fn rows(&self, heat: &Heat) -> Vec<HeatKey> {
+        let mut rows = Vec::new();
+        for p in &heat.parts {
+            rows.push((p.name.clone(), None));
+            if self.is_open(p) {
+                let sensors = p.sensors.iter();
+                rows.extend(sensors.map(|(s, _)| (p.name.clone(), Some(s.clone()))));
+            }
+        }
+        rows
+    }
+
+    /// Called by the draw pass once it knows how many rows fit.
+    pub fn set_page(&mut self, page: usize, heat: &Heat) {
+        self.page = page.max(1);
+        let rows = self.rows(heat);
+        let at = |k: &HeatKey| rows.iter().position(|r| r == k);
+        if let Some(i) = self.selected.as_ref().and_then(at) {
+            self.scroll = self.scroll.clamp((i + 1).saturating_sub(self.page), i);
+        }
+        self.scroll = self.scroll.min(rows.len().saturating_sub(self.page));
+    }
+
+    fn step(&mut self, by: isize, heat: &Heat) {
+        let rows = self.rows(heat);
+        let at = |k: &HeatKey| rows.iter().position(|r| r == k);
+        let next = match self.selected.as_ref().and_then(at) {
+            Some(i) => i.saturating_add_signed(by),
+            None => self.scroll,
+        };
+        self.selected = rows.get(next.min(rows.len().saturating_sub(1))).cloned();
+    }
+
+    fn set_open(&mut self, open: Option<bool>, heat: &Heat) {
+        let Some((name, sensor)) = self.selected.clone() else {
+            return;
+        };
+        let part = heat.parts.iter().find(|p| p.name == name);
+        let is_open = part.is_some_and(|p| self.is_open(p));
+        // Closing from inside a part closes it and lands on its header.
+        if sensor.is_none() && open.unwrap_or(!is_open) {
+            self.open.insert(name);
+        } else if open != Some(true) {
+            self.open.remove(&name);
+            self.selected = Some((name, None));
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -90,6 +167,8 @@ pub enum Action {
     None,
     Quit,
     Suspend,
+    /// Start lowest and highest temperatures again.
+    ForgetExtremes,
     /// Sample every this many milliseconds.
     Interval(u64),
     Signal {
@@ -102,6 +181,8 @@ pub enum Action {
 pub struct App {
     pub host: Host,
     pub view: View,
+    pub pane: Pane,
+    pub heat: HeatList,
     pub rows: Vec<Row>,
     pub sort: Sort,
     /// One row per process instead of one per app.
@@ -128,6 +209,8 @@ impl App {
         App {
             host,
             view: View::default(),
+            pane: Pane::Usage,
+            heat: HeatList::default(),
             rows: Vec::new(),
             sort: Sort::Cpu,
             flat: false,
@@ -432,9 +515,34 @@ impl App {
             return Action::None;
         }
 
-        let page = self.page as isize;
+        // The same in both panes.
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('t') | KeyCode::Tab => {
+                self.pane = match self.pane {
+                    Pane::Usage => Pane::Heat,
+                    Pane::Heat => Pane::Usage,
+                };
+                return Action::None;
+            }
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                return Action::None;
+            }
+            KeyCode::Char('?') => {
+                self.help = true;
+                return Action::None;
+            }
+            KeyCode::Char('+' | '=') => return self.change_interval(false),
+            KeyCode::Char('-') => return self.change_interval(true),
+            _ => {}
+        }
+        if self.pane == Pane::Heat {
+            return self.heat_key(key.code);
+        }
+
+        let page = self.page as isize;
+        match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
             KeyCode::PageDown => self.step(page),
@@ -455,10 +563,6 @@ impl App {
             }
             KeyCode::Char('/') => self.typing = true,
             KeyCode::Char('x') => self.ask_to_stop(),
-            KeyCode::Char(' ') => self.paused = !self.paused,
-            KeyCode::Char('?') => self.help = true,
-            KeyCode::Char('+' | '=') => return self.change_interval(false),
-            KeyCode::Char('-') => return self.change_interval(true),
             KeyCode::Esc => {
                 // One layer at a time: selection first, then the filter.
                 if self.selected.take().is_none() {
@@ -470,6 +574,27 @@ impl App {
             _ => return Action::None,
         }
         self.key_at = Some(Instant::now());
+        Action::None
+    }
+
+    fn heat_key(&mut self, code: KeyCode) -> Action {
+        let (list, heat) = (&mut self.heat, &*self.view.heat);
+        let page = list.page as isize;
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => list.step(1, heat),
+            KeyCode::Up | KeyCode::Char('k') => list.step(-1, heat),
+            KeyCode::PageDown => list.step(page, heat),
+            KeyCode::PageUp => list.step(-page, heat),
+            KeyCode::Home => list.selected = list.rows(heat).first().cloned(),
+            KeyCode::End => list.selected = list.rows(heat).last().cloned(),
+            KeyCode::Enter => list.set_open(None, heat),
+            KeyCode::Right | KeyCode::Char('l') => list.set_open(Some(true), heat),
+            KeyCode::Left | KeyCode::Char('h') => list.set_open(Some(false), heat),
+            KeyCode::Char('r') => return Action::ForgetExtremes,
+            // One layer at a time, as in the other pane.
+            KeyCode::Esc if list.selected.take().is_none() => self.pane = Pane::Usage,
+            _ => {}
+        }
         Action::None
     }
 
@@ -693,6 +818,44 @@ pub mod tests {
         assert_eq!(a.selected_row().unwrap().pid, Some(10));
         press(&mut a, KeyCode::Left);
         assert_eq!((a.rows.len(), a.selected_index()), (1, Some(0)));
+    }
+
+    #[test]
+    fn the_temperature_pane_opens_parts_and_leaves_the_other_pane_alone() {
+        use crate::heat::{tests::part, Memory};
+        use crate::sys::{Kind, Sensors};
+        let mut a = app(vec![proc(10, "x", 0.5, 1)]);
+        press(&mut a, KeyCode::Down);
+        let kept = a.selected.clone();
+        let drive = part(Kind::Drive, "SSD", None, &[("only", 30.0)]);
+        let cpu = part(Kind::Cpu, "CPU", None, &[("one", 50.0), ("two", 40.0)]);
+        a.view.heat = Arc::new(Memory::default().take(
+            Sensors {
+                parts: vec![cpu, drive],
+                ..Sensors::default()
+            },
+            Instant::now(),
+        ));
+        press(&mut a, KeyCode::Char('t'));
+        assert_eq!(a.pane, Pane::Heat);
+        a.heat.set_page(10, &a.view.heat);
+        let rows = |a: &App| a.heat.rows(&a.view.heat).len();
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(rows(&a), 4);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.heat.selected.as_ref().unwrap().1.as_deref(), Some("one"));
+        press(&mut a, KeyCode::Left);
+        assert_eq!((rows(&a), &a.heat.selected.as_ref().unwrap().1), (2, &None));
+        press(&mut a, KeyCode::End);
+        press(&mut a, KeyCode::Enter); // a single sensor has nothing to open
+        assert_eq!(rows(&a), 2);
+        // Nothing here can stop a process or change the list of them.
+        assert_eq!(press(&mut a, KeyCode::Char('x')), Action::None);
+        assert!(a.confirm.is_none());
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!((a.pane, a.selected), (Pane::Usage, kept));
     }
 
     #[test]

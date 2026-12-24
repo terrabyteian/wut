@@ -78,7 +78,7 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
     )
 }
 
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 

@@ -6,11 +6,12 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
+use crate::heat::{self, Heat};
 use crate::identity::Identity;
-use crate::sys::{Flow, Gpu, Memory, Pressure, ProcKey, Sample, Ticks, TopReading};
+use crate::sys::{Flow, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks, TopReading};
 
 const WINDOW: Nanos = SEC;
 /// Unaccounted CPU time is a small difference between large sums, so it is
@@ -222,6 +223,7 @@ pub struct View {
     pub own: f64,
     pub history: History,
     pub verdict: Vec<Remark>,
+    pub heat: Arc<Heat>,
 }
 
 impl View {
@@ -343,6 +345,8 @@ pub struct Model {
     pinned_since: Map<String, Nanos>,
     top: TopReading,
     unseen: Arc<Identity>,
+    heat: Arc<Heat>,
+    temperatures: heat::Memory,
 }
 
 impl Model {
@@ -380,7 +384,19 @@ impl Model {
                 detail: why.into(),
                 ..Identity::default()
             }),
+            heat: Arc::default(),
+            temperatures: heat::Memory::default(),
         }
+    }
+
+    pub fn sensors(&mut self, reading: Sensors) {
+        self.heat = Arc::new(self.temperatures.take(reading, Instant::now()));
+    }
+
+    /// Lowest and highest temperatures start again from here.
+    pub fn forget_extremes(&mut self) -> Arc<Heat> {
+        self.heat = Arc::new(self.temperatures.forget(&self.heat));
+        self.heat.clone()
     }
 
     pub fn top(&mut self, reading: TopReading) {
@@ -457,6 +473,7 @@ impl Model {
             gpu: self.gpu.back().map(|(_, latest)| Gpu {
                 busy: self.gpu.iter().map(|(_, g)| g.busy).sum::<f64>() / self.gpu.len() as f64,
                 memory: latest.memory,
+                memory_total: latest.memory_total,
             }),
             disk: rate(&self.disk, WINDOW),
             net: rate(&self.net, WINDOW),
@@ -471,6 +488,7 @@ impl Model {
         self.remember(&view, now);
         view.history = self.history.clone();
         view.groups = group(&view.procs, |_| true);
+        view.heat = self.heat.clone();
         let pinned = self.pinned(&view, now);
         view.verdict = verdict(&view, pinned);
         self.previous = Some(now);
@@ -715,6 +733,7 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
             );
         }
     }
+    out.extend(v.heat.trouble(&v.groups));
     // Problems first; the sort is stable, so equals keep their order.
     out.sort_by_key(|r| match r.tone {
         Tone::Alarm => 0,
@@ -728,7 +747,6 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
 mod tests {
     use super::*;
     use crate::sys::{Coalition, RawProc, Usage};
-    use std::time::Instant;
 
     const TICK: Duration = Duration::from_millis(250);
 

@@ -8,7 +8,8 @@ Default branch is **master** (not main).
 One screen that says what the machine is doing and who is responsible, without
 hopping around. Weigh every change against that:
 
-- **Readable first.** Words before numbers, one row per app, no tabs.
+- **Readable first.** Words before numbers, one row per app. Two panes, usage and
+  temperatures, built the same way; think hard before there is a third.
 - **Never invent a number.** What the system will not tell us is `None` in the
   code and `–` on screen, never 0. Estimates are marked `~`.
 - **Cheap.** A monitor must not be what it reports. It shows its own CPU use in
@@ -18,12 +19,15 @@ hopping around. Weigh every change against that:
 
 - `src/sys/`: the only platform code. `mod.rs` has the types a collector must
   supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `helper.rs`) and
-  `linux.rs` supply them; `unix.rs` is what both do the same way, and `quiet.rs`
+  `linux.rs` supply them. A `Thermometer` (`smc.rs`; `hwmon.rs` with `nvml.rs`) reads the sensors
+  on a thread of its own; `unix.rs` is what both do the same way, and `quiet.rs`
   decides which idle processes can go unread. Wording that differs between
   systems is in `sys::WORDS`.
 - `src/identity.rs`: which app a process belongs to, and what to call it.
-- `src/model.rs`: counters to rates, and grouping. No I/O.
-- `src/app.rs`, `src/ui.rs`: input and state, then drawing. `src/screen.rs` puts
+- `src/model.rs`: counters to rates, and grouping. `src/heat.rs`: temperatures over
+  time. No I/O in either.
+- `src/app.rs`, `src/ui.rs`: input and state, then drawing; `src/ui/heat.rs` is the
+  temperature pane. `src/screen.rs` puts
   the result on the terminal.
 
 ## Conventions
