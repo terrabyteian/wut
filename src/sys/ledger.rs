@@ -123,8 +123,51 @@ mod tests {
         // The kernel and launchd, which libproc keeps from everybody but root.
         for pid in [0, 1] {
             let (cpu, memory) = ledgers.of(pid).unwrap();
-            assert!(cpu > 0 && memory > 1 << 20, "{pid}: {cpu}, {memory}");
+            assert!(cpu > 0 && memory > 0, "{pid}: {cpu}, {memory}");
         }
         assert!(ledgers.of(i32::MAX).is_none());
+    }
+
+    /// `874M`, `1399M+`, `4336K-` → bytes, and the size of one unit.
+    fn size(text: &str) -> Option<(f64, f64)> {
+        let text = text.trim_end_matches(['+', '-']);
+        let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
+        let unit = 1024f64.powi("BKMG".find(unit)? as i32);
+        Some((number.parse::<f64>().ok()? * unit, unit))
+    }
+
+    /// `top` may ask the kernel about everybody the official way. What we show has
+    /// to be the same, on whichever macOS this runs.
+    #[test]
+    fn memory_is_what_top_says() {
+        let ledgers = Ledgers::open().unwrap();
+        let top = std::process::Command::new("/usr/bin/top")
+            .args(["-l", "1", "-F", "-R", "-o", "pid", "-stats", "pid,mem"])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let (mut all, mut wrong) = (0, Vec::new());
+        for line in String::from_utf8_lossy(&top.stdout).lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [pid, memory] = words[..] else { continue };
+            let (Ok(pid), Some((theirs, unit))) = (pid.parse(), size(memory)) else {
+                continue;
+            };
+            let Some((_, ours)) = ledgers.of(pid) else {
+                continue; // it has exited
+            };
+            all += 1;
+            // Rounded, and some have moved on in the meantime.
+            if (ours as f64 - theirs).abs() > unit + theirs * 0.05 {
+                wrong.push((pid, memory.to_string(), ours));
+            }
+        }
+        assert!(all > 50, "only {all} processes to compare");
+        assert!(
+            wrong.len() * 10 < all,
+            "{} of {all}: {wrong:?}",
+            wrong.len()
+        );
+        assert!(!wrong.iter().any(|w| w.0 == 0), "the kernel: {wrong:?}");
     }
 }
