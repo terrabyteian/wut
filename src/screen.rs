@@ -91,7 +91,7 @@ fn size() -> io::Result<Rect> {
 /// Characters that take one column and never combine with a neighbour: nearly
 /// everything wut draws. Anything else goes the long way round.
 fn is_plain(c: char) -> bool {
-    matches!(c, ' '..='~' | '·' | '×' | '–' | '…' | '“' | '”' | '←'..='↓' | '▾'
+    matches!(c, ' '..='~' | '°' | '·' | '×' | '–' | '…' | '“' | '”' | '←'..='↓' | '▾'
         | '\u{2500}'..='\u{259f}')
 }
 

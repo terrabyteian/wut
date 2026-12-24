@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
+use super::nvml::Nvml;
 use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
@@ -42,6 +43,7 @@ pub struct Collector {
     /// Block device or interface name → whether it is real hardware.
     drives: Map<String, bool>,
     links: Map<String, bool>,
+    nvidia: Option<Nvml>,
     /// The graphics card that publishes its load, if any.
     gpu: Option<PathBuf>,
     generation: u64,
@@ -63,7 +65,11 @@ impl Collector {
             links: Map::default(),
             gpu: (0..4)
                 .map(|i| PathBuf::from(format!("/sys/class/drm/card{i}/device")))
-                .find(|device| gpu(device).is_some()),
+                .filter_map(|device| Some((gpu(&device)?.memory_total, device)))
+                // Not the one inside the processor, if there is another.
+                .min_by_key(|(memory, _)| std::cmp::Reverse(*memory))
+                .map(|(_, device)| device),
+            nvidia: Nvml::open(),
             generation: 0,
             clock: Clock::start(),
             quiet: Quiet::default(),
@@ -103,7 +109,10 @@ impl Collector {
             load: load(),
             disk: files.read(c"/proc/diskstats").and_then(|t| self.disk(t)),
             net: files.read(c"/proc/net/dev").and_then(|t| self.net(t)),
-            gpu: self.gpu.as_deref().and_then(gpu),
+            gpu: match &self.nvidia {
+                Some(card) => card.gpu(),
+                None => self.gpu.as_deref().and_then(gpu),
+            },
             space: space(),
         };
         self.files = files;
@@ -549,8 +558,8 @@ fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Option<Flow> {
     real.or(any)
 }
 
-/// AMD publishes its load in sysfs. NVIDIA and Intel need vendor libraries or
-/// root, so there the line is left out.
+/// AMD publishes its load in sysfs. For NVIDIA see `nvml`; Intel needs root, so
+/// there the line is left out.
 fn gpu(device: &Path) -> Option<Gpu> {
     let number = |name: &str| -> Option<u64> {
         let text = fs::read_to_string(device.join(name)).ok()?;
@@ -559,6 +568,7 @@ fn gpu(device: &Path) -> Option<Gpu> {
     Some(Gpu {
         busy: (number("gpu_busy_percent")? as f64 / 100.0).min(1.0),
         memory: number("mem_info_vram_used").unwrap_or(0),
+        memory_total: number("mem_info_vram_total"),
     })
 }
 

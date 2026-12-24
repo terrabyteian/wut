@@ -3,6 +3,7 @@
 mod app;
 mod fast;
 mod format;
+mod heat;
 mod identity;
 mod model;
 mod screen;
@@ -18,10 +19,10 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use crossterm::event::{Event, KeyEventKind};
 
-use app::{Action, App};
+use app::{Action, App, Pane};
 use model::{Model, View};
 use screen::Screen;
-use sys::{Collector, Sample, TopReading};
+use sys::{Collector, Sample, Sensors, Thermometer, TopReading};
 
 /// What is my machine doing, and who is responsible?
 #[derive(Parser)]
@@ -33,11 +34,15 @@ struct Cli {
     /// Measure for three seconds, print one plain-text report and exit
     #[arg(long)]
     once: bool,
+    /// Start with temperatures, fans and power (`t` switches)
+    #[arg(short, long)]
+    temperatures: bool,
 }
 
 enum Msg {
     Sample(Box<Sample>, u64),
     Top(TopReading),
+    Sensors(Sensors),
     Input(Event),
     Failed(String),
 }
@@ -62,6 +67,7 @@ fn main() -> Result<()> {
     let every = if cli.once { 2 } else { 10 };
     sys::helper::watch_top(every, move |r| top.send(Msg::Top(r)).is_ok());
     let pace = collect(collector, cli.interval, tx.clone());
+    let seen = feel(tx.clone(), cli.temperatures || cli.once);
 
     if cli.once {
         let result = once(&rx, model);
@@ -86,7 +92,11 @@ fn main() -> Result<()> {
         STOP.store(true, Ordering::Relaxed); // the terminal is gone
     });
     let mut screen = Screen::open()?;
-    let result = run(&mut screen, App::new(host, cli.interval), model, &rx, &pace);
+    let mut app = App::new(host, cli.interval);
+    if cli.temperatures {
+        app.pane = Pane::Heat;
+    }
+    let result = run(&mut screen, app, model, &rx, &pace, &seen);
     ratatui::restore();
     sys::helper::stop();
     result
@@ -122,12 +132,35 @@ fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Send
     pace
 }
 
+/// Reads the temperatures, also on a thread of its own: some sensors are slow.
+/// Say through the returned channel whether anybody is looking at them.
+fn feel(tx: Sender<Msg>, mut seen: bool) -> Sender<bool> {
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut thermometer = Thermometer::new();
+        while tx.send(Msg::Sensors(thermometer.read(seen))).is_ok() {
+            let wait = if seen {
+                heat::EVERY
+            } else {
+                heat::UNSEEN_EVERY
+            };
+            match told.recv_timeout(wait) {
+                Ok(now) => seen = now,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+    tell
+}
+
 fn run(
     screen: &mut Screen,
     mut app: App,
     mut model: Model,
     rx: &mpsc::Receiver<Msg>,
     pace: &Sender<u64>,
+    seen: &Sender<bool>,
 ) -> Result<()> {
     screen.draw(|f| ui::draw(f, &mut app))?;
     while !STOP.load(Ordering::Relaxed) {
@@ -146,9 +179,15 @@ fn run(
                     redraw = true;
                 }
                 Msg::Top(r) => model.top(r),
+                Msg::Sensors(s) => model.sensors(s), // drawn with the next sample
                 Msg::Failed(e) => bail!(e),
                 Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => {
-                    match app.key(k) {
+                    let pane = app.pane;
+                    let action = app.key(k);
+                    if app.pane != pane {
+                        let _ = seen.send(app.pane == Pane::Heat);
+                    }
+                    match action {
                         Action::None => {}
                         Action::Quit => return Ok(()),
                         Action::Interval(ms) => {
@@ -162,6 +201,7 @@ fn run(
                             let note = stop(&name, &targets, force);
                             app.say(note);
                         }
+                        Action::ForgetExtremes => app.view.heat = model.forget_extremes(),
                         Action::Suspend => screen.suspend()?,
                     }
                     redraw = true;
@@ -200,6 +240,7 @@ fn once(rx: &mpsc::Receiver<Msg>, mut model: Model) -> Result<()> {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Msg::Sample(s, own)) => view = model.sample(*s, own),
             Ok(Msg::Top(r)) => model.top(r),
+            Ok(Msg::Sensors(s)) => model.sensors(s),
             Ok(Msg::Failed(e)) => bail!(e),
             _ => {}
         }
@@ -246,6 +287,28 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
     }
     if let Some((d, u)) = v.net {
         writeln!(out, "network  down {}/s, up {}/s", decimal(d), decimal(u))?;
+    }
+    for p in &v.heat.parts {
+        let limit = p
+            .limit
+            .map_or(String::new(), |l| format!(", limit {l:.0} C"));
+        let watts = p.watts.map_or(String::new(), |w| format!(", {w:.0} W"));
+        writeln!(
+            out,
+            "heat     {}: {:.0} C{limit}{watts}",
+            p.name, p.heat.now
+        )?;
+    }
+    for f in &v.heat.fans {
+        let speed = match (f.rpm, f.speed) {
+            (Some(rpm), _) => format!("{rpm:.0} rpm"),
+            (None, Some(speed)) => format!("{:.0}%", speed * 100.0),
+            (None, None) => "-".into(),
+        };
+        writeln!(out, "fan      {}: {speed}", f.name)?;
+    }
+    if let Some(w) = v.heat.watts {
+        writeln!(out, "power    {w:.1} W")?;
     }
     writeln!(
         out,

@@ -24,10 +24,20 @@ mod iokit;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+mod smc;
+#[cfg(target_os = "macos")]
 pub use macos::{started, Collector};
+#[cfg(target_os = "macos")]
+pub use smc::Thermometer;
 
 #[cfg(target_os = "linux")]
+mod hwmon;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod nvml;
+#[cfg(target_os = "linux")]
+pub use hwmon::Thermometer;
 #[cfg(target_os = "linux")]
 pub use linux::{started, Collector};
 /// Linux answers everything itself, so there is nobody to ask for help.
@@ -130,7 +140,9 @@ pub struct Flow {
 pub struct Gpu {
     /// 0.0..=1.0
     pub busy: f64,
+    /// In use, of `memory_total` where the card has memory of its own.
     pub memory: u64,
+    pub memory_total: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -194,6 +206,64 @@ pub struct Coalition {
     pub fresh: bool,
     pub cpu_ns: u64,
     pub disk: Flow,
+}
+
+/// What the temperature sensors say, read by a `Thermometer`. That is a thread of
+/// its own: a sensor can take tens of milliseconds to answer, which a sample of
+/// everything else must not wait for.
+#[derive(Clone, Default, Debug)]
+pub struct Sensors {
+    /// Names are unique, and stay the same from one reading to the next.
+    pub parts: Vec<Part>,
+    pub fans: Vec<Fan>,
+    /// What the whole machine draws, only if that is measured.
+    pub watts: Option<f64>,
+    /// What cannot be read here and what would help, as one sentence for the user.
+    pub missing: Option<&'static str>,
+}
+
+/// Kinds of parts, in the order they are listed.
+#[allow(dead_code)] // no system has something to say about all of them
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Kind {
+    Cpu,
+    /// The first one listed is the one `Sample::gpu` is about.
+    Gpu,
+    Memory,
+    Drive,
+    Board,
+    Network,
+    Battery,
+    Other,
+}
+
+/// Something you could point at inside the machine.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub kind: Kind,
+    /// As its owner would call it: "Samsung 990 PRO", not "nvme0".
+    pub name: Arc<str>,
+    /// At least one. The hottest speaks for the part.
+    pub sensors: Vec<Spot>,
+    /// Where it slows itself down or shuts off, as the part itself reports it.
+    pub limit: Option<f64>,
+    pub watts: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Spot {
+    /// Unique within its part.
+    pub name: Arc<str>,
+    pub celsius: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fan {
+    pub name: Arc<str>,
+    /// 0 is a fan that stands still, which many do when it is cool.
+    pub rpm: Option<f64>,
+    /// 0.0..=1.0 of its full speed, if that is known.
+    pub speed: Option<f64>,
 }
 
 #[cfg(test)]
