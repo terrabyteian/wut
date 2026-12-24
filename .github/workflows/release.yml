@@ -1,0 +1,102 @@
+name: Release
+
+# Runs scripts/release.sh on a runner instead of the maintainer's Mac. The
+# script is still the whole process (bump, checks, build, commit, tag, push,
+# GitHub release, Homebrew formula); this workflow only provides the
+# toolchain and credentials.
+#
+# Start it by hand: Actions -> Release -> Run workflow, or
+#   gh workflow run release.yml -f version=X.Y.Z [-f dry_run=true]
+#
+# Cost: this is the one job that uses a macOS runner, because the
+# darwin-arm64 binary is built natively and the script cross-builds Linux
+# from there with zig, exactly as it does locally. It only runs when a
+# release is cut. Free while the repo is public; on a private repo macOS
+# minutes are billed at a multiple, so expect each release to use a
+# noticeable slice of the monthly allowance.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version, X.Y.Z (no leading v)"
+        required: true
+        type: string
+      dry_run:
+        description: "Checks and builds only: no commit, tag, push or release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+# Never two releases at once, and never cancel one halfway through a push.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # The release job tests on macOS only; this covers the Linux collector, on
+  # both architectures, before anything ships.
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: release
+    needs: check
+    # release.sh refuses to run off the default branch; fail early and clearly.
+    if: github.ref == 'refs/heads/master'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history and tags: the script checks for an existing tag, and
+          # --generate-notes needs the previous one. Credentials stay
+          # persisted because the script pushes the bump and tag.
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+
+      # No build cache here: released binaries are always built from scratch.
+      - name: Install zig and cargo-zigbuild
+        run: brew install zig cargo-zigbuild
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # The job token cannot push to another repo, so the formula update in
+      # terrabyteian/homebrew-tap goes over SSH with a write deploy key on
+      # that repo; its private half is the TAP_DEPLOY_KEY secret. The host
+      # key is GitHub's published ed25519 key (api.github.com/meta).
+      - name: Load Homebrew tap deploy key
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          [ -n "$TAP_DEPLOY_KEY" ] || { echo "::error::TAP_DEPLOY_KEY secret is not set"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$TAP_DEPLOY_KEY" > ~/.ssh/tap_deploy_key
+          chmod 600 ~/.ssh/tap_deploy_key
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/tap_known_hosts
+          echo "TAP_REMOTE=git@github.com:terrabyteian/homebrew-tap.git" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/tap_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/tap_known_hosts" >> "$GITHUB_ENV"
+
+      - name: Run scripts/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            scripts/release.sh --dry-run "$VERSION"
+          else
+            scripts/release.sh "$VERSION"
+          fi

@@ -1,0 +1,53 @@
+# Agent notes for wut
+
+wut is a process monitor: a single-crate Rust binary, TUI plus `--once`.
+Default branch is **master** (not main).
+
+## What it is for
+
+One screen that says what the machine is doing and who is responsible, without
+hopping around. Weigh every change against that:
+
+- **Readable first.** Words before numbers, one row per app, no tabs.
+- **Never invent a number.** What the system will not tell us is `None` in the
+  code and `–` on screen, never 0. Estimates are marked `~`.
+- **Cheap.** A monitor must not be what it reports. It shows its own CPU use in
+  the title line; look at it before and after a change to the collector.
+
+## Layout
+
+- `src/sys/`: the only platform code. `mod.rs` has the types a collector must
+  supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `helper.rs`) and
+  `linux.rs` supply them; `unix.rs` is what both do the same way. Wording that
+  differs between systems is in `sys::WORDS`.
+- `src/identity.rs`: which app a process belongs to, and what to call it.
+- `src/model.rs`: counters to rates, and grouping. No I/O.
+- `src/app.rs`, `src/ui.rs`: input and state, then drawing.
+
+## Conventions
+
+- Tests are inline `mod tests`. Parsers take text, so they can be tested on
+  fixtures; the collectors are also tested against the machine they run on.
+- Every `unsafe` block has a `SAFETY:` comment. Clippy has no warnings.
+- Check a changed number against a second source: `getrusage` or `ps` for CPU,
+  `iostat`, `netstat`, `/proc/meminfo`. `top` on macOS under-reads CPU.
+- From a Mac, `cargo zigbuild --target aarch64-unknown-linux-gnu` compiles the
+  Linux side. CI tests all three targets.
+- User-visible changes go in `README.md` and in the docs site,
+  `terrabyteian/terrabyteian.github.io` under `docs/wut/`. Every release needs
+  an entry in `docs/wut/changelog.md` there; the version the site shows comes
+  from the newest one.
+
+## Release process
+
+To take a change from the working tree to a release, the docs site and the local
+install, the user calls `/release` (`.claude/skills/release/`).
+
+`scripts/release.sh X.Y.Z` is the whole process; `scripts/README.md` has the
+mechanics and the recovery steps. Never release by hand, and never edit the
+Homebrew formula by hand. Prefer the workflow, which runs the same script on a
+GitHub macOS runner: `gh workflow run release.yml -f version=X.Y.Z`. Release
+notes are generated from commit messages, so write those for a changelog reader.
+
+Archive names are load-bearing: `install.sh` builds its download URL from
+`wut-<tag>-<os>-<arch>.tar.gz`.
