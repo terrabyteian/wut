@@ -1,49 +1,53 @@
 //! Linux collector: everything comes from /proc and /sys.
 
+use std::ffi::CStr;
+use std::fmt::Write;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
+use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
-use crate::fast::Map;
+use crate::fast::{Clock, Map, Nanos, MS, SEC};
 use crate::identity::{basename, describe, Raw};
 
 /// A process keeps its pid and start time across `exec`, so an identity cached
 /// forever can go stale.
-const REIDENTIFY: Duration = Duration::from_secs(30);
-/// Memory and disk of a process that is not using CPU are read this often.
-const QUIET_EVERY: Duration = Duration::from_millis(500);
+const REIDENTIFY: Nanos = 60 * SEC;
 /// Inode of the machine's own pid namespace (PROC_PID_INIT_INO).
 const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
 const PF_KTHREAD: u64 = 0x0020_0000;
 
 struct Known {
+    key: ProcKey,
     comm: String,
     identity: Arc<Identity>,
-    read_at: Instant,
+    read_at: Nanos,
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
-    usage: Usage,
-    usage_at: Instant,
+    usage: Option<Reading<Usage>>,
     seen: u64,
 }
 
 pub struct Collector {
     page: u64,
     home: String,
-    known: Map<ProcKey, Known>,
+    known: Map<i32, Known>,
     users: Map<u32, Arc<str>>,
     /// Block device or interface name → whether it is real hardware.
     drives: Map<String, bool>,
     links: Map<String, bool>,
+    /// The graphics card that publishes its load, if any.
+    gpu: Option<PathBuf>,
     generation: u64,
-    text: String,
+    clock: Clock,
+    quiet: Quiet,
+    files: Files,
 }
 
 impl Collector {
@@ -57,8 +61,13 @@ impl Collector {
             users: Map::default(),
             drives: Map::default(),
             links: Map::default(),
+            gpu: (0..4)
+                .map(|i| PathBuf::from(format!("/sys/class/drm/card{i}/device")))
+                .find(|device| gpu(device).is_some()),
             generation: 0,
-            text: String::new(),
+            clock: Clock::start(),
+            quiet: Quiet::default(),
+            files: Files::default(),
         })
     }
 
@@ -79,119 +88,146 @@ impl Collector {
 
     pub fn sample(&mut self) -> Result<Sample> {
         let at = Instant::now();
-        let stat = fs::read_to_string("/proc/stat").context("reading /proc/stat")?;
-        let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
-        let psi = fs::read_to_string("/proc/pressure/memory").ok();
-        Ok(Sample {
+        let mut files = std::mem::take(&mut self.files);
+        let cores = cores(files.read(c"/proc/stat").context("reading /proc/stat")?);
+        let procs = self.procs(&cores, &mut files)?;
+        let psi = files.read(c"/proc/pressure/memory").map(str::to_string);
+        let meminfo = files.read(c"/proc/meminfo");
+        let memory = memory(meminfo.context("reading /proc/meminfo")?, psi.as_deref());
+        let sample = Sample {
             at,
-            cores: cores(&stat),
-            procs: self.procs(at)?,
+            cores,
+            procs,
             coalitions: Vec::new(),
-            memory: memory(&meminfo, psi.as_deref()),
+            memory,
             load: load(),
-            disk: self.disk(),
-            net: self.net(),
-            gpu: gpu(),
+            disk: files.read(c"/proc/diskstats").and_then(|t| self.disk(t)),
+            net: files.read(c"/proc/net/dev").and_then(|t| self.net(t)),
+            gpu: self.gpu.as_deref().and_then(gpu),
             space: space(),
-        })
+        };
+        self.files = files;
+        Ok(sample)
     }
 
-    fn procs(&mut self, now: Instant) -> Result<Vec<RawProc>> {
+    fn procs(&mut self, cores: &[Ticks], files: &mut Files) -> Result<Vec<RawProc>> {
+        let now = self.clock.now();
+        let mut quiet = self.quiet;
+        let worked: u64 = cores.iter().map(|c| c.busy - c.interrupts).sum();
+        quiet.begin(now, worked * tick_ns());
         self.generation += 1;
         let mut all = std::mem::take(&mut self.known);
         let mut out = Vec::with_capacity(all.len() + 16);
         for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<i32>().ok())
-            else {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
                 continue;
             };
-            let mut text = std::mem::take(&mut self.text);
             // A process can exit at any point in here; then it is simply gone.
-            let stat = read_into(&format!("/proc/{pid}/stat"), &mut text)
-                .and_then(|()| Stat::parse(&text));
-            if let Some(stat) = stat {
-                let key = ProcKey {
-                    pid,
-                    start_us: stat.start_us(),
-                };
-                let known = all.entry(key);
-                let known = known.or_insert_with(|| self.first_sight(key, &stat, now));
-                self.refresh(known, key, &stat, now);
-                out.push(RawProc {
-                    key,
-                    identity: known.identity.clone(),
-                    usage: Some(known.usage),
-                    coalition: None,
-                });
-            }
-            self.text = text;
+            // A pid cannot come round to another process between two sweeps.
+            let usage = match all.get(&pid).filter(|k| k.confirmed) {
+                Some(k) => quiet.wait(&k.usage),
+                None => None,
+            };
+            let usage = usage.or_else(|| self.look(pid, &mut all, &mut quiet, files, now));
+            let (Some(usage), Some(known)) = (usage, all.get_mut(&pid)) else {
+                continue;
+            };
+            known.seen = self.generation;
+            out.push(RawProc {
+                key: known.key,
+                identity: known.identity.clone(),
+                usage: Some(usage),
+                fresh: known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r)),
+                coalition: None,
+            });
         }
         all.retain(|_, k| k.seen == self.generation);
         self.known = all;
+        self.quiet = quiet;
         Ok(out)
     }
 
-    fn first_sight(&mut self, key: ProcKey, stat: &Stat, now: Instant) -> Known {
-        Known {
-            comm: stat.comm.to_string(),
-            identity: Arc::new(self.identity(key.pid, stat)),
-            read_at: now,
-            confirmed: false,
-            usage: self.usage(key.pid, stat),
-            usage_at: now,
-            seen: self.generation,
-        }
-    }
-
-    fn refresh(&mut self, known: &mut Known, key: ProcKey, stat: &Stat, now: Instant) {
-        let returning = known.seen != self.generation;
-        known.seen = self.generation;
-        if !returning {
-            return;
-        }
-        let same = known.comm == stat.comm;
-        if !same || !known.confirmed || now - known.read_at >= REIDENTIFY {
-            let spread = if known.confirmed {
-                0
-            } else {
-                key.pid as u64 * 37 % 30_000
+    /// Reads one process, and who it is if that is due.
+    fn look(
+        &mut self,
+        pid: i32,
+        all: &mut Map<i32, Known>,
+        quiet: &mut Quiet,
+        files: &mut Files,
+        now: Nanos,
+    ) -> Option<Usage> {
+        let mut text = std::mem::take(&mut files.stat);
+        let found = files.read_of(pid, "stat", &mut text).and_then(Stat::parse);
+        let usage = found.map(|stat| {
+            let key = ProcKey {
+                pid,
+                start_us: stat.start_us(),
             };
-            known.identity = Arc::new(self.identity(key.pid, stat));
-            known.read_at = now
-                .checked_sub(Duration::from_millis(spread))
-                .unwrap_or(now);
-            known.confirmed = same;
-            known.comm = stat.comm.to_string();
-        }
-        let cpu_ns = stat.cpu_ns();
-        let due = now - known.usage_at + Duration::from_millis(20) >= QUIET_EVERY;
-        if cpu_ns != known.usage.cpu_ns || due {
-            known.usage = self.usage(key.pid, stat);
-            known.usage_at = now;
-        }
+            let known = all.get_mut(&pid).filter(|k| k.key == key);
+            let (known, same) = match known {
+                Some(known) => {
+                    let same = known.comm == stat.comm;
+                    if !same || !known.confirmed || now - known.read_at >= REIDENTIFY {
+                        // Once per process, so the first batch does not stay in
+                        // step and land on a single sample every time.
+                        let ahead = if known.confirmed {
+                            0
+                        } else {
+                            pid as u64 * 37 * MS % REIDENTIFY
+                        };
+                        known.identity = Arc::new(self.identity(pid, &stat));
+                        known.read_at = now - ahead;
+                        known.confirmed = same;
+                        known.comm = stat.comm.to_string();
+                    }
+                    (known, same)
+                }
+                None => {
+                    let known = Known {
+                        key,
+                        comm: stat.comm.to_string(),
+                        identity: Arc::new(self.identity(pid, &stat)),
+                        read_at: now,
+                        confirmed: false,
+                        usage: None,
+                        seen: 0,
+                    };
+                    let slot = all.entry(pid).insert_entry(known);
+                    (slot.into_mut(), false)
+                }
+            };
+            let cpu_ns = stat.cpu_ns();
+            // Memory and disk hardly change without any CPU use.
+            let last = known.usage.as_ref().map(|r| r.value);
+            let usage = match last {
+                Some(last) if same && last.cpu_ns == cpu_ns && !quiet.sweeping() => last,
+                _ => self.usage(pid, cpu_ns, files),
+            };
+            quiet.note(&mut known.usage, |u| u.cpu_ns, usage);
+            usage
+        });
+        files.stat = text;
+        usage
     }
 
-    fn usage(&self, pid: i32, stat: &Stat) -> Usage {
+    fn usage(&self, pid: i32, cpu_ns: u64, files: &mut Files) -> Usage {
+        let mut text = std::mem::take(&mut files.other);
         // Resident minus shared: pages of libraries and shared buffers would
         // otherwise count once per process, and an app's total would be fiction.
-        let private = fs::read_to_string(format!("/proc/{pid}/statm"))
-            .ok()
-            .and_then(|s| {
-                let mut f = s.split_ascii_whitespace().skip(1).map(str::parse::<u64>);
-                let (resident, shared) = (f.next()?.ok()?, f.next()?.ok()?);
-                Some(resident.saturating_sub(shared) * self.page)
-            });
-        Usage {
-            cpu_ns: stat.cpu_ns(),
+        let private = files.read_of(pid, "statm", &mut text).and_then(|s| {
+            let mut f = s.split_ascii_whitespace().skip(1).map(str::parse::<u64>);
+            let (resident, shared) = (f.next()?.ok()?, f.next()?.ok()?);
+            Some(resident.saturating_sub(shared) * self.page)
+        });
+        let usage = Usage {
+            cpu_ns,
             footprint: private.unwrap_or(0),
             // Only the owner and root may read this one.
-            disk: fs::read_to_string(format!("/proc/{pid}/io"))
-                .ok()
-                .and_then(|s| process_io(&s)),
-        }
+            disk: files.read_of(pid, "io", &mut text).and_then(process_io),
+        };
+        files.other = text;
+        usage
     }
 
     fn identity(&mut self, pid: i32, stat: &Stat) -> Identity {
@@ -252,9 +288,8 @@ impl Collector {
         }
     }
 
-    fn disk(&mut self) -> Option<Flow> {
-        let text = fs::read_to_string("/proc/diskstats").ok()?;
-        diskstats(&text, |name| {
+    fn disk(&mut self, text: &str) -> Option<Flow> {
+        diskstats(text, |name| {
             // Loop, device-mapper, RAID and zram devices sit on top of real
             // ones, so counting them would count the same bytes twice.
             *self
@@ -264,9 +299,8 @@ impl Collector {
         })
     }
 
-    fn net(&mut self) -> Option<Flow> {
-        let text = fs::read_to_string("/proc/net/dev").ok()?;
-        netdev(&text, |name| {
+    fn net(&mut self, text: &str) -> Option<Flow> {
+        netdev(text, |name| {
             *self.links.entry(name.to_string()).or_insert_with(|| {
                 Path::new("/sys/class/net")
                     .join(name)
@@ -277,10 +311,56 @@ impl Collector {
     }
 }
 
-fn read_into(path: &str, text: &mut String) -> Option<()> {
-    text.clear();
-    fs::File::open(path).ok()?.read_to_string(text).ok()?;
-    Some(())
+/// Reads small files of /proc over and over, into the same memory. It leaves out
+/// what `fs::read_to_string` does to find out how much there is to read: /proc
+/// does not say, and the questions cost as much as the answer.
+#[derive(Default)]
+struct Files {
+    path: String,
+    buf: Vec<u8>,
+    stat: Vec<u8>,
+    other: Vec<u8>,
+}
+
+impl Files {
+    fn read(&mut self, path: &CStr) -> Option<&str> {
+        slurp(path, &mut self.buf)
+    }
+
+    fn read_of<'a>(&mut self, pid: i32, name: &str, buf: &'a mut Vec<u8>) -> Option<&'a str> {
+        self.path.clear();
+        write!(self.path, "/proc/{pid}/{name}\0").ok()?;
+        slurp(CStr::from_bytes_with_nul(self.path.as_bytes()).ok()?, buf)
+    }
+}
+
+/// The whole file as text, in `buf`.
+fn slurp<'a>(path: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a str> {
+    if buf.is_empty() {
+        buf.resize(4096, 0);
+    }
+    // SAFETY: the path is NUL-terminated.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut len = 0;
+    let whole = loop {
+        let room = &mut buf[len..];
+        // SAFETY: the pointer and length are those of `room`.
+        match unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) } {
+            0 => break true,
+            n if n > 0 => len += n as usize,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break false, // the process has exited
+        }
+        if len == buf.len() {
+            buf.resize(len * 2, 0);
+        }
+    };
+    // SAFETY: opened above and not used afterwards.
+    unsafe { libc::close(fd) };
+    std::str::from_utf8(&buf[..len]).ok().filter(|_| whole)
 }
 
 /// The fields of /proc/<pid>/stat we use.
@@ -310,7 +390,7 @@ impl<'a> Stat<'a> {
         })
     }
     fn cpu_ns(&self) -> u64 {
-        self.cpu * (1_000_000_000 / ticks_per_second())
+        self.cpu * tick_ns()
     }
     fn start_us(&self) -> u64 {
         boot_seconds() * 1_000_000 + self.start * (1_000_000 / ticks_per_second())
@@ -321,6 +401,10 @@ fn ticks_per_second() -> u64 {
     static TICKS: OnceLock<u64> = OnceLock::new();
     // SAFETY: sysconf has no preconditions.
     *TICKS.get_or_init(|| unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64)
+}
+
+fn tick_ns() -> Nanos {
+    SEC / ticks_per_second()
 }
 
 /// Read once: the kernel derives it from the clock, so it can change by a
@@ -467,14 +551,14 @@ fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Option<Flow> {
 
 /// AMD publishes its load in sysfs. NVIDIA and Intel need vendor libraries or
 /// root, so there the line is left out.
-fn gpu() -> Option<Gpu> {
-    let number = |p: std::path::PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
-    (0..4).find_map(|i| {
-        let device = Path::new("/sys/class/drm").join(format!("card{i}/device"));
-        Some(Gpu {
-            busy: (number(device.join("gpu_busy_percent"))? as f64 / 100.0).min(1.0),
-            memory: number(device.join("mem_info_vram_used")).unwrap_or(0),
-        })
+fn gpu(device: &Path) -> Option<Gpu> {
+    let number = |name: &str| -> Option<u64> {
+        let text = fs::read_to_string(device.join(name)).ok()?;
+        text.trim().parse().ok()
+    };
+    Some(Gpu {
+        busy: (number("gpu_busy_percent")? as f64 / 100.0).min(1.0),
+        memory: number("mem_info_vram_used").unwrap_or(0),
     })
 }
 

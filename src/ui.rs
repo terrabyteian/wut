@@ -9,16 +9,17 @@
 use std::collections::VecDeque;
 use std::time::{Instant, SystemTime};
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
-use ratatui::Frame;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, Row, Sort, IDLE};
 use crate::format::{bytes, decimal, duration, percent};
-use crate::model::{group, Group, Tone};
+use crate::model::{Group, Tone};
+use crate::screen::{columns, put};
 use crate::sys::{Pressure, WORDS};
 
 const APPS: Color = Color::Blue;
@@ -42,10 +43,13 @@ fn load_color(fraction: f64) -> Color {
     }
 }
 
-pub fn draw(f: &mut Frame, app: &mut App) {
-    let area = f.area();
+pub fn draw(f: &mut Buffer, app: &mut App) {
+    let area = f.area;
+    if area.is_empty() {
+        return; // a terminal that has not been given a size yet
+    }
     if area.width < 40 || area.height < 8 {
-        f.render_widget("wut needs at least 40×8", area);
+        "wut needs at least 40×8".render(area, f);
         return;
     }
     let inner = Rect {
@@ -59,7 +63,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ..inner
     };
 
-    f.render_widget(title(app, inner.width as usize), row(0));
+    put(&title(app, inner.width as usize), row(0), f);
 
     let mut meters = meters(app, inner.width as usize);
     if area.height < 18 {
@@ -67,13 +71,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     let mut y = 2;
     for m in meters {
-        f.render_widget(m, row(y));
+        put(&m, row(y), f);
         y += 1;
     }
     y += 1;
 
     let bottom = area.height - 1;
-    f.render_widget(footer(app, inner.width as usize), row(bottom));
+    put(&footer(app, inner.width as usize), row(bottom), f);
 
     let mut table = Rect {
         y,
@@ -82,9 +86,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     };
     if app.selected.is_some() && table.height > 4 {
         table.height -= 1;
-        f.render_widget(selection(app, inner.width as usize), row(table.bottom()));
+        put(
+            &selection(app, inner.width as usize),
+            row(table.bottom()),
+            f,
+        );
     }
-    let groups = group(&app.view.procs);
+    let groups = &app.view.groups;
     if area.width >= SIDE_FROM {
         let side = (area.width * 3 / 10).clamp(38, 56);
         table.width -= side + 3;
@@ -96,7 +104,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let disk = side.height * 2 / 5;
         draw_ranking(
             f,
-            &groups,
+            groups,
             Rect {
                 height: side.height - disk,
                 ..side
@@ -105,7 +113,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         );
         draw_ranking(
             f,
-            &groups,
+            groups,
             Rect {
                 y: side.bottom() - disk,
                 height: disk,
@@ -116,9 +124,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if table.height >= 10 {
         table.height -= 2;
         for (i, what) in [Sort::Memory, Sort::Disk].into_iter().enumerate() {
-            f.render_widget(
-                summary(&groups, inner.width as usize, what),
+            put(
+                &summary(groups, inner.width as usize, what),
                 row(table.bottom() + i as u16),
+                f,
             );
         }
     }
@@ -133,27 +142,30 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 // ── Text helpers ──
 
-/// Cuts with an ellipsis or pads with spaces to exactly `width` columns.
-fn fit(s: &str, width: usize) -> String {
-    let full = s.width();
-    if full <= width {
-        return format!("{s}{}", " ".repeat(width - full));
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
+/// Cuts with an ellipsis or pads with spaces to exactly `room` columns.
+fn fit(s: &str, room: usize) -> String {
+    let full = columns(s);
+    let mut out = String::with_capacity(s.len().min(room * 4) + room);
+    let mut used = full;
+    if full <= room {
+        out.push_str(s);
+    } else {
+        used = 0;
+        for c in s.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w + 1 > room {
+                break;
+            }
+            out.push(c);
+            used += w;
         }
-        out.push(c);
-        used += w;
+        if room > 0 {
+            out.push('…');
+            used += 1;
+        }
     }
-    if width > 0 {
-        out.push('…');
-        used += 1;
-    }
-    out + &" ".repeat(width.saturating_sub(used))
+    out.extend(std::iter::repeat_n(' ', room.saturating_sub(used)));
+    out
 }
 
 /// Eighth-block bar. Anything above zero shows at least a sliver.
@@ -172,13 +184,13 @@ fn level(fraction: f64) -> char {
     LEVELS[((fraction.clamp(0.0, 1.0) * 8.0) as usize).min(7)]
 }
 
-fn columns(spans: &[Span]) -> usize {
-    spans.iter().map(Span::width).sum()
+fn total(spans: &[Span]) -> usize {
+    spans.iter().map(|s| columns(&s.content)).sum()
 }
 
 /// Appends `right` flush with the right edge, or leaves it out if it does not fit.
 fn push_right(spans: &mut Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) {
-    let (l, r) = (columns(spans), columns(&right));
+    let (l, r) = (total(spans), total(&right));
     if l + r + 2 <= width {
         spans.push(Span::raw(" ".repeat(width - l - r)));
         spans.extend(right);
@@ -253,13 +265,13 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
                 details: Vec<Vec<Span<'static>>>,
                 past: Vec<Span<'static>>| {
         let mut spans = vec![Span::from(fit(label, LABEL)).bold()];
-        let pad = gauge.saturating_sub(columns(&gauge_spans)) + 2;
+        let pad = gauge.saturating_sub(total(&gauge_spans)) + 2;
         spans.extend(gauge_spans);
         spans.push(Span::raw(" ".repeat(pad)));
         // Whole pieces or nothing: half a number is worse than none.
         let mut used = 0;
         for d in details {
-            let w = columns(&d);
+            let w = total(&d);
             if used + w > detail {
                 break;
             }
@@ -283,7 +295,7 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
             } else {
                 "█".repeat(((part * bar_width as f64).round() as usize).min(bar_width - used))
             };
-            used += text.width();
+            used += columns(&text);
             spans.push(Span::from(text).fg(*color));
         }
         spans.push(Span::styled("░".repeat(bar_width - used), dim()));
@@ -468,7 +480,7 @@ fn bar_scale(rows: &[Row]) -> f64 {
     scale
 }
 
-fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_table(f: &mut Buffer, app: &mut App, area: Rect) {
     app.set_page(area.height.saturating_sub(1) as usize);
     let c = layout(area.width as usize);
     let scale = bar_scale(&app.rows);
@@ -483,7 +495,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     let what = if app.flat { "Process" } else { "App" };
     let counted = format!("{what}  ({} processes)", app.view.process_count());
     let what = if app.filter.is_empty() {
-        if counted.width() < c.name {
+        if columns(&counted) < c.name {
             counted
         } else {
             what.to_string()
@@ -510,7 +522,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     if c.detail > 0 {
         spans.push(head(format!("  {}", fit("Doing", c.detail)), None));
     }
-    f.render_widget(Line::from(spans), Rect { height: 1, ..area });
+    put(&Line::from(spans), Rect { height: 1, ..area }, f);
 
     let selected = app.selected_index();
     for (i, row) in app.rows.iter().enumerate().skip(app.scroll).take(app.page) {
@@ -522,13 +534,14 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
                 s.style = Style::new().add_modifier(Modifier::REVERSED);
             }
         }
-        f.render_widget(
-            line,
+        put(
+            &line,
             Rect {
                 y,
                 height: 1,
                 ..area
             },
+            f,
         );
     }
     if app.rows.is_empty() && !app.filter.is_empty() {
@@ -537,7 +550,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
             height: 1,
             ..area
         };
-        f.render_widget(Line::styled("nothing matches", dim()), at);
+        put(&Line::styled("nothing matches", dim()), at, f);
     }
 }
 
@@ -552,8 +565,8 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         ],
         (false, n) => {
             let count = format!(" ×{n}{}", if row.open { " ▾" } else { "" });
-            let room = c.name.saturating_sub(count.width() + 1);
-            let shown = if row.name.width() > room {
+            let room = c.name.saturating_sub(columns(&count) + 1);
+            let shown = if columns(&row.name) > room {
                 fit(&row.name, room)
             } else {
                 row.name.to_string()
@@ -561,11 +574,11 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
             vec![Span::raw(shown), Span::styled(count, dim())]
         }
     };
-    if columns(&name) >= c.name {
+    if total(&name) >= c.name {
         let text: String = name.iter().map(|s| s.content.as_ref()).collect();
         name = vec![Span::raw(fit(&text, c.name.saturating_sub(1)) + " ")];
     } else {
-        name.push(Span::raw(" ".repeat(c.name - columns(&name))));
+        name.push(Span::raw(" ".repeat(c.name - total(&name))));
     }
     if !idle && !row.child {
         name[0].style = name[0].style.bold();
@@ -627,14 +640,14 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
 }
 
 /// Apps by one resource, largest first, as `(name, amount)`.
-fn ranking<'a>(groups: &[Group<'a>], by: Sort, room: usize) -> Vec<(&'a str, f64)> {
+fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
     let amount = |g: &Group| match by {
         Sort::Disk => g.disk.filter(|d| *d >= 1000.0),
         _ => g.memory.map(|m| m as f64),
     };
     let mut all: Vec<_> = groups
         .iter()
-        .filter_map(|g| Some((&**g.name, amount(g)?)))
+        .filter_map(|g| Some((&*g.name, amount(g)?)))
         .collect();
     let order = |a: &(&str, f64), b: &(&str, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0));
     if room < all.len() {
@@ -659,9 +672,9 @@ fn ranking_title(by: Sort) -> &'static str {
     }
 }
 
-fn draw_ranking(f: &mut Frame, groups: &[Group], area: Rect, by: Sort) {
-    let head = Span::from(ranking_title(by)).bold();
-    f.render_widget(head, Rect { height: 1, ..area });
+fn draw_ranking(f: &mut Buffer, groups: &[Group], area: Rect, by: Sort) {
+    let head = Line::from(ranking_title(by)).bold();
+    put(&head, Rect { height: 1, ..area }, f);
 
     // The last line stays empty to separate the lists.
     let room = area.height.saturating_sub(2) as usize;
@@ -677,7 +690,7 @@ fn draw_ranking(f: &mut Frame, groups: &[Group], area: Rect, by: Sort) {
             height: 1,
             ..area
         };
-        f.render_widget(Line::styled("nobody right now", dim()), at);
+        put(&Line::styled("nobody right now", dim()), at, f);
     }
     for (i, (name, amount)) in rows.into_iter().enumerate() {
         let text = amount_text(by, amount);
@@ -687,13 +700,14 @@ fn draw_ranking(f: &mut Frame, groups: &[Group], area: Rect, by: Sort) {
             Span::from(fit(&bar(amount / largest, bar_width), bar_width)).fg(color),
             Span::raw(format!("{text:>10}")),
         ]);
-        f.render_widget(
-            line,
+        put(
+            &line,
             Rect {
                 y: area.y + 1 + i as u16,
                 height: 1,
                 ..area
             },
+            f,
         );
     }
 }
@@ -708,7 +722,7 @@ fn summary(groups: &[Group], width: usize, by: Sort) -> Line<'static> {
     for (i, (name, amount)) in rows.into_iter().enumerate() {
         let text = amount_text(by, amount);
         let name = format!("{}{name} ", if i > 0 { "   " } else { "" });
-        if columns(&spans) + name.width() + text.width() > width {
+        if total(&spans) + columns(&name) + columns(&text) > width {
             break;
         }
         spans.push(Span::raw(name));
@@ -778,7 +792,7 @@ fn footer(app: &App, width: usize) -> Line<'static> {
     ];
     let mut spans = Vec::new();
     for (key, what) in keys {
-        if columns(&spans) + key.width() + what.width() + 4 > width {
+        if total(&spans) + columns(key) + columns(what) + 4 > width {
             break;
         }
         spans.push(Span::from(key).bold());
@@ -789,8 +803,8 @@ fn footer(app: &App, width: usize) -> Line<'static> {
 
 // ── Dialogs ──
 
-fn dialog(f: &mut Frame, title: &'static str, lines: Vec<Line<'static>>) {
-    let area = f.area();
+fn dialog(f: &mut Buffer, title: &'static str, lines: Vec<Line<'static>>) {
+    let area = f.area;
     let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 6).min(area.width);
     let height = (lines.len() as u16 + 4).min(area.height);
     let at = Rect {
@@ -803,11 +817,11 @@ fn dialog(f: &mut Frame, title: &'static str, lines: Vec<Line<'static>>) {
         .border_type(BorderType::Rounded)
         .title(Span::from(format!(" {title} ")).bold())
         .padding(Padding::symmetric(2, 1));
-    f.render_widget(Clear, at);
-    f.render_widget(Paragraph::new(lines).block(block), at);
+    Clear.render(at, f);
+    Paragraph::new(lines).block(block).render(at, f);
 }
 
-fn draw_confirm(f: &mut Frame, app: &App) {
+fn draw_confirm(f: &mut Buffer, app: &App) {
     let Some(c) = &app.confirm else { return };
     let who = match c.targets.as_slice() {
         [one] => format!("{} (pid {})", c.name, one.pid),
@@ -833,7 +847,7 @@ fn draw_confirm(f: &mut Frame, app: &App) {
     );
 }
 
-fn draw_help(f: &mut Frame, app: &App) {
+fn draw_help(f: &mut Buffer, app: &App) {
     let item = |key: &'static str, what: &'static str| {
         Line::from(vec![Span::from(fit(key, 13)).bold(), Span::raw(what)])
     };
@@ -868,8 +882,7 @@ mod tests {
     use crate::model::{Remark, View};
     use crate::sys::{Gpu, Memory};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
+    use unicode_width::UnicodeWidthStr;
 
     fn demo() -> App {
         let mut a = App::new(host(), 250);
@@ -912,8 +925,7 @@ mod tests {
                     tone: Tone::Notice,
                     text: "CPU busy, led by app0".into(),
                 }],
-                procs,
-                ..View::default()
+                ..View::of(procs)
             },
             Instant::now(),
         );
@@ -921,9 +933,8 @@ mod tests {
     }
 
     fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
-        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| draw(f, a)).unwrap();
-        let b = t.backend().buffer().clone();
+        let mut b = Buffer::empty(Rect::new(0, 0, w, h));
+        draw(&mut b, a);
         (0..h)
             .map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect())
             .collect()
@@ -931,8 +942,8 @@ mod tests {
 
     #[test]
     fn draws_at_every_size_in_every_state() {
-        for w in [1, 20, 40, 60, 80, 100, 119, 120, 150, 185, 300] {
-            for h in [1, 7, 8, 12, 18, 24, 56, 100] {
+        for w in [0, 1, 20, 40, 60, 80, 100, 119, 120, 150, 185, 300] {
+            for h in [0, 1, 7, 8, 12, 18, 24, 56, 100] {
                 let mut a = demo();
                 screen(&mut a, w, h);
                 a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -983,13 +994,7 @@ mod tests {
         let mut p = proc(1, "secret", 0.0, 0);
         (p.cpu, p.memory, p.disk) = (None, None, None);
         let mut a = App::new(host(), 250);
-        a.update(
-            View {
-                procs: vec![p],
-                ..View::default()
-            },
-            Instant::now(),
-        );
+        a.update(View::of(vec![p]), Instant::now());
         let s = screen(&mut a, 100, 24);
         let row = s.iter().find(|l| l.contains("secret")).unwrap();
         assert_eq!(row.matches('–').count(), 3, "{row}");
