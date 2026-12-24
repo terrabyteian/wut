@@ -859,6 +859,116 @@ pub mod tests {
     }
 
     #[test]
+    fn typing_a_filter_types_and_does_nothing_else() {
+        let mut a = app(vec![proc(1, "xterm", 0.5, 1), proc(2, "bash", 0.4, 9)]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Char('/'));
+        for c in "Xqt".chars() {
+            assert_eq!(press(&mut a, KeyCode::Char(c)), Action::None);
+        }
+        assert_eq!((a.rows.len(), a.confirm.is_none()), (0, true));
+        press(&mut a, KeyCode::Down); // means nothing here
+        press(&mut a, KeyCode::Backspace);
+        press(&mut a, KeyCode::Backspace);
+        assert_eq!(names(&a), ["xterm"]);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!((a.typing, a.filter.as_str()), (false, "X"));
+        // One layer at a time.
+        press(&mut a, KeyCode::Esc);
+        assert_eq!((a.selected.is_none(), a.rows.len()), (true, 1));
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(names(&a), ["xterm", "bash"]);
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char('2')); // a whole pid
+        assert_eq!(names(&a), ["bash"]);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!((a.typing, a.rows.len()), (false, 2));
+    }
+
+    #[test]
+    fn ranking_by_memory_and_disk_and_one_row_per_process() {
+        let mut procs = vec![
+            proc(1, "cpu", 0.9, 1),
+            proc(2, "memory", 0.1, 900),
+            proc(3, "disk", 0.2, 5),
+            proc(4, "disk", 0.3, 5),
+        ];
+        procs[2].disk = Some(5e6);
+        let mut a = app(procs);
+        assert_eq!(names(&a), ["cpu", "disk", "memory"]);
+        press(&mut a, KeyCode::Char('m'));
+        assert_eq!(names(&a), ["memory", "disk", "cpu"]);
+        press(&mut a, KeyCode::Char('d'));
+        assert_eq!(names(&a), ["disk", "cpu", "memory"]);
+        press(&mut a, KeyCode::Char('a'));
+        let pids = |a: &App| a.rows.iter().map(|r| r.pid.unwrap()).collect::<Vec<_>>();
+        assert_eq!(pids(&a), [3, 1, 4, 2]);
+        press(&mut a, KeyCode::End);
+        assert_eq!(a.selected_index(), Some(3));
+        press(&mut a, KeyCode::Char('c'));
+        assert_eq!((pids(&a), a.selected.is_none()), (vec![1, 4, 3, 2], true));
+    }
+
+    #[test]
+    fn the_pace_has_a_fastest_and_a_slowest_step() {
+        let mut a = app(vec![]);
+        let faster = |a: &mut App| press(a, KeyCode::Char('+'));
+        assert_eq!(faster(&mut a), Action::Interval(200));
+        assert_eq!(faster(&mut a), Action::Interval(100));
+        assert_eq!(faster(&mut a), Action::None);
+        a.interval_ms = 1500; // from the command line
+        assert_eq!(press(&mut a, KeyCode::Char('-')), Action::Interval(2000));
+        assert_eq!(press(&mut a, KeyCode::Char('-')), Action::None);
+        a.interval_ms = 1500;
+        assert_eq!(faster(&mut a), Action::Interval(1000));
+    }
+
+    #[test]
+    fn a_paused_screen_stands_still_and_help_takes_one_key() {
+        let mut a = app(vec![proc(1, "a", 0.9, 1)]);
+        press(&mut a, KeyCode::Char(' '));
+        a.update(View::default(), Instant::now());
+        assert_eq!(a.rows.len(), 1);
+        press(&mut a, KeyCode::Char(' '));
+        a.update(View::default(), Instant::now());
+        assert_eq!(a.rows.len(), 0);
+        press(&mut a, KeyCode::Char('?'));
+        assert_eq!(press(&mut a, KeyCode::Char('q')), Action::None);
+        assert_eq!(
+            (a.help, press(&mut a, KeyCode::Char('q'))),
+            (false, Action::Quit)
+        );
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(a.key(ctrl('c')), Action::Quit);
+        assert_eq!(a.key(ctrl('z')), Action::Suspend);
+        assert_eq!(a.key(ctrl('x')), Action::None);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_only_as_far_as_it_must() {
+        let mut a = app((1..=30)
+            .map(|i| proc(i, &format!("p{i:02}"), 0.5, 1))
+            .collect());
+        press(&mut a, KeyCode::PageDown); // the first press selects
+        assert_eq!((a.selected_index(), a.scroll), (Some(0), 0));
+        press(&mut a, KeyCode::PageDown);
+        assert_eq!((a.selected_index(), a.scroll), (Some(10), 1));
+        press(&mut a, KeyCode::End);
+        assert_eq!((a.selected_index(), a.scroll), (Some(29), 20));
+        press(&mut a, KeyCode::PageUp);
+        assert_eq!((a.selected_index(), a.scroll), (Some(19), 19));
+        press(&mut a, KeyCode::Home);
+        assert_eq!((a.selected_index(), a.scroll), (Some(0), 0));
+        a.set_page(100);
+        assert_eq!(a.scroll, 0);
+        // The selected one exits: nothing else is selected in its place.
+        a.update(View::of(vec![proc(2, "p02", 0.5, 1)]), Instant::now());
+        assert!(a.selected.is_some() && a.selected_proc().is_none());
+        press(&mut a, KeyCode::Char('x'));
+        assert!(a.confirm.is_none());
+    }
+
+    #[test]
     fn the_kernel_cannot_be_targeted() {
         let mut a = app(vec![proc(0, "kernel_task", 0.5, 1)]);
         press(&mut a, KeyCode::Down);

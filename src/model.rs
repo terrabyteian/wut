@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
 use crate::heat::{self, Heat};
 use crate::identity::Identity;
-use crate::sys::{Flow, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks, TopReading};
+use crate::sys::{Flow, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks};
 
 const WINDOW: Nanos = SEC;
 /// Unaccounted CPU time is a small difference between large sums, so it is
@@ -25,7 +25,7 @@ const UNSEEN: f64 = 0.1;
 /// Using this much of a core counts as "pinning" it.
 const PINNED: f64 = 0.9;
 const PINNED_FOR: Nanos = 10 * SEC;
-/// Our own use is small, and jumps when `top` reports.
+/// Our own use is small, and comes in steps.
 const OWN_WINDOW: Nanos = 10 * SEC;
 
 /// Counter readings over time. Always holds one point older than the window.
@@ -77,57 +77,13 @@ fn rate(series: &Series<Flow>, window: Nanos) -> Option<(f64, f64)> {
     })
 }
 
-/// Where a process's CPU and disk figures come from.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    /// Its own counters.
-    Itself,
-    /// Its coalition's counters; the kernel refuses its own.
-    Coalition(u64),
-    /// Nothing but `top`'s last report. Rare: a process of another user among
-    /// ours, such as one started with sudo.
-    Top,
-}
-
-struct Shared {
-    cpu: Series<u64>,
-    disk: Series<Flow>,
-    members: Vec<ProcKey>,
-    last_seen: Nanos,
-}
-
-impl Shared {
-    fn cores(&self, window: Nanos) -> Option<f64> {
-        let (t1, b) = self.cpu.last()?;
-        let (t0, a) = self.cpu.base(t1, window)?;
-        let secs = seconds(t1.saturating_sub(t0));
-        (secs > 0.0).then(|| b.saturating_sub(a) as f64 / 1e9 / secs)
-    }
-
-    /// How much of the total is this member's. Exact when it is alone, which
-    /// most are; otherwise split the way `top` last saw it.
-    fn share(&self, key: ProcKey, top: &Map<i32, f64>) -> f64 {
-        if self.members.len() == 1 {
-            return 1.0;
-        }
-        let of = |k: &ProcKey| top.get(&k.pid).copied().unwrap_or(0.0);
-        let total: f64 = self.members.iter().map(of).sum();
-        if total > 0.0 {
-            return of(&key) / total;
-        }
-        // Until then it goes to the service the coalition was made for,
-        // which is its oldest member.
-        let oldest = self.members.iter().min_by_key(|k| (k.start_us, k.pid));
-        f64::from(u8::from(oldest == Some(&key)))
-    }
-}
-
 struct Tracked {
     identity: Arc<Identity>,
     cpu: Series<u64>,
     disk: Series<Flow>,
     memory: Option<u64>,
-    source: Source,
+    /// Its counters could be read in the last sample it was in.
+    known: bool,
     /// Last sample before it appeared: it had used nothing then.
     born_after: Option<Nanos>,
     exited: bool,
@@ -219,7 +175,7 @@ pub struct View {
     pub procs: Vec<Proc>,
     /// All of `procs`, by app.
     pub groups: Vec<Group>,
-    /// Cores wut itself is using, helpers included.
+    /// Cores wut itself is using.
     pub own: f64,
     pub history: History,
     pub verdict: Vec<Remark>,
@@ -334,7 +290,6 @@ pub struct Model {
     first: Option<Nanos>,
     previous: Option<Nanos>,
     tracked: Map<ProcKey, Tracked>,
-    shared: Map<u64, Shared>,
     cores: Vec<Series<Ticks>>,
     disk: Series<Flow>,
     net: Series<Flow>,
@@ -343,7 +298,6 @@ pub struct Model {
     history: History,
     history_at: Option<Nanos>,
     pinned_since: Map<String, Nanos>,
-    top: TopReading,
     unseen: Arc<Identity>,
     heat: Arc<Heat>,
     temperatures: heat::Memory,
@@ -365,7 +319,6 @@ impl Model {
             first: None,
             previous: None,
             tracked: Map::default(),
-            shared: Map::default(),
             cores: Vec::new(),
             disk: Series::new(),
             net: Series::new(),
@@ -374,10 +327,6 @@ impl Model {
             history: History::default(),
             history_at: None,
             pinned_since: Map::default(),
-            top: TopReading {
-                memory: Map::default(),
-                cpu: Map::default(),
-            },
             unseen: Arc::new(Identity {
                 group: unseen.into(),
                 name: unseen.into(),
@@ -397,10 +346,6 @@ impl Model {
     pub fn forget_extremes(&mut self) -> Arc<Heat> {
         self.heat = Arc::new(self.temperatures.forget(&self.heat));
         self.heat.clone()
-    }
-
-    pub fn top(&mut self, reading: TopReading) {
-        self.top = reading;
     }
 
     pub fn sample(&mut self, s: Sample, own_cpu_ns: u64) -> View {
@@ -443,28 +388,25 @@ impl Model {
                 self.disk = Series::new();
             }
             self.disk.push(now, f, WINDOW);
+        } else {
+            self.disk = Series::new(); // or the last rate would stay for good
         }
         if let Some(f) = s.net {
             self.net.push(now, f, WINDOW);
+        } else {
+            self.net = Series::new();
         }
         if let Some(g) = s.gpu {
             self.gpu.push_back((now, g));
-            while self.gpu.front().is_some_and(|(t, _)| now - *t >= WINDOW) {
-                self.gpu.pop_front();
-            }
+        }
+        // A card can miss a reading, but not all of them for this long.
+        while self.gpu.front().is_some_and(|(t, _)| now - *t >= WINDOW) {
+            self.gpu.pop_front();
         }
         self.own.push(now, own_cpu_ns, OWN_WINDOW);
 
         let mut procs = self.procs(now, first);
         self.account_for_the_rest(&mut procs, slow_busy, now, first);
-        // `top` is still running, so its CPU time is not in our own yet.
-        let me = std::process::id() as i32;
-        let top: f64 = procs
-            .iter()
-            .filter(|p| p.identity.ppid == me && &*p.identity.name == "top")
-            .filter_map(|p| p.cpu)
-            .sum();
-
         let own = self.own.base(now, OWN_WINDOW).zip(self.own.last());
         let mut view = View {
             cores,
@@ -479,10 +421,9 @@ impl Model {
             net: rate(&self.net, WINDOW),
             space: s.space,
             procs,
-            own: top
-                + own.map_or(0.0, |((t0, a), (t1, b))| {
-                    (b - a) as f64 / 1e9 / seconds(t1 - t0).max(0.001)
-                }),
+            own: own.map_or(0.0, |((t0, a), (t1, b))| {
+                b.saturating_sub(a) as f64 / 1e9 / seconds(t1 - t0).max(0.001)
+            }),
             ..View::default()
         };
         self.remember(&view, now);
@@ -490,34 +431,22 @@ impl Model {
         view.groups = group(&view.procs, |_| true);
         view.heat = self.heat.clone();
         let pinned = self.pinned(&view, now);
-        view.verdict = verdict(&view, pinned);
+        // One sample says nothing about the CPU, so there is nothing to say yet.
+        if self.previous.is_some() {
+            view.verdict = verdict(&view, pinned);
+        }
         self.previous = Some(now);
         view
     }
 
     fn track(&mut self, s: &Sample, now: Nanos) {
-        for c in &s.coalitions {
-            let shared = self.shared.entry(c.id).or_insert_with(|| Shared {
-                cpu: Series::new(),
-                disk: Series::new(),
-                members: Vec::new(),
-                last_seen: now,
-            });
-            if c.fresh {
-                shared.cpu.push(now, c.cpu_ns, SLOW_WINDOW);
-                shared.disk.push(now, c.disk, WINDOW);
-            }
-            shared.members.clear();
-            shared.last_seen = now;
-        }
-        self.shared.retain(|_, c| c.last_seen == now);
         for p in &s.procs {
             let t = self.tracked.entry(p.key).or_insert_with(|| Tracked {
                 identity: p.identity.clone(),
                 cpu: Series::new(),
                 disk: Series::new(),
                 memory: None,
-                source: Source::Top,
+                known: false,
                 born_after: self.previous,
                 exited: false,
                 last_seen: now,
@@ -527,27 +456,21 @@ impl Model {
                 t.identity = p.identity.clone();
             }
             t.last_seen = now;
-            t.source = match (p.usage, p.coalition) {
-                (Some(_), _) => Source::Itself,
-                (None, Some(id)) => Source::Coalition(id),
-                (None, None) => Source::Top,
-            };
-            if let Some(c) = p.coalition.and_then(|id| self.shared.get_mut(&id)) {
-                c.members.push(p.key);
-            }
+            t.known = p.usage.is_some();
             if let Some(u) = p.usage.filter(|_| p.fresh) {
                 t.push_cpu(now, u.cpu_ns);
-                if let Some(disk) = u.disk {
-                    if let (None, Some(birth)) = (t.disk.last(), t.born_after) {
-                        t.disk.push(birth, Flow::default(), WINDOW);
+                match (u.disk, p.service_disk) {
+                    (Some(disk), _) => {
+                        if let (None, Some(birth)) = (t.disk.last(), t.born_after) {
+                            t.disk.push(birth, Flow::default(), WINDOW);
+                        }
+                        t.disk.push(now, disk, WINDOW);
                     }
-                    t.disk.push(now, disk, WINDOW);
+                    // Older than the process, so it did not start from zero.
+                    (None, Some(disk)) => t.disk.push(now, disk, WINDOW),
+                    (None, None) => t.disk = Series::new(),
                 }
                 t.memory = Some(u.footprint);
-            } else if p.usage.is_some() {
-                // Nothing new.
-            } else if let Some(m) = self.top.memory.get(&p.key.pid) {
-                t.memory = Some(*m);
             }
         }
         // What a process did right before exiting still happened. Without this,
@@ -562,18 +485,10 @@ impl Model {
         self.tracked
             .iter()
             .filter_map(|(key, t)| {
-                let (cpu, disk) = match t.source {
-                    Source::Itself => (t.cores(now, first, WINDOW), t.disk_rate(now, first)),
-                    _ if t.exited => (None, None),
-                    Source::Top => (self.top.cpu.get(&key.pid).copied(), None),
-                    Source::Coalition(id) => {
-                        let c = self.shared.get(&id)?;
-                        let share = c.share(*key, &self.top.cpu);
-                        // Nothing says how a coalition's disk use divides.
-                        let alone = c.members.len() == 1;
-                        let disk = rate(&c.disk, WINDOW).filter(|_| alone).map(|(r, w)| r + w);
-                        (c.cores(WINDOW).map(|total| total * share), disk)
-                    }
+                let (cpu, disk) = if t.known {
+                    (t.cores(now, first, WINDOW), t.disk_rate(now, first))
+                } else {
+                    (None, None)
                 };
                 if t.exited && cpu.unwrap_or(0.0) < 0.001 && disk.unwrap_or(0.0) < 1000.0 {
                     return None;
@@ -583,7 +498,7 @@ impl Model {
                     identity: t.identity.clone(),
                     cpu,
                     estimated: false,
-                    memory: t.memory.filter(|_| !t.exited),
+                    memory: t.memory.filter(|_| t.known && !t.exited),
                     disk,
                     exited: t.exited,
                 })
@@ -600,13 +515,9 @@ impl Model {
         if procs.is_empty() || procs.iter().any(|p| p.key.pid == 0 && p.cpu.is_none()) {
             return;
         }
-        let own = self.tracked.iter().filter_map(|(key, t)| match t.source {
-            Source::Itself => t.cores(now, first, SLOW_WINDOW),
-            Source::Top if !t.exited => self.top.cpu.get(&key.pid).copied(),
-            _ => None,
-        });
-        let shared = self.shared.values().filter_map(|c| c.cores(SLOW_WINDOW));
-        let unseen = busy - own.sum::<f64>() - shared.sum::<f64>();
+        let known = self.tracked.values().filter(|t| t.known);
+        let own = known.filter_map(|t| t.cores(now, first, SLOW_WINDOW));
+        let unseen = busy - own.sum::<f64>();
         if unseen >= UNSEEN {
             procs.push(Proc {
                 key: ProcKey {
@@ -746,7 +657,7 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::{Coalition, RawProc, Usage};
+    use crate::sys::{RawProc, Usage};
 
     const TICK: Duration = Duration::from_millis(250);
 
@@ -768,7 +679,7 @@ mod tests {
                 disk: Some(Flow::default()),
             }),
             fresh: cpu_ms.is_some(),
-            coalition: None,
+            service_disk: None,
         }
     }
 
@@ -793,7 +704,6 @@ mod tests {
             gpu: None,
             space: None,
             procs,
-            coalitions: Vec::new(),
         }
     }
 
@@ -825,6 +735,78 @@ mod tests {
         let v =
             Model::new(true).sample(sample(Instant::now(), 0, 0, vec![raw(1, "a", Some(9))]), 0);
         assert_eq!(cpu(&v, 1), None);
+        assert!(v.verdict.is_empty() && v.history.cpu.is_empty());
+    }
+
+    #[test]
+    fn what_can_no_longer_be_read_is_unknown_and_not_what_it_was() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        // `count`: what the counters have reached, if they can be read.
+        let mut at = |i: u64, count: Option<u64>| {
+            let mut s = sample(t0 + TICK * i as u32, 250 * i, 0, vec![raw(1, "a", Some(0))]);
+            let flow = count.map(|n| Flow {
+                read: n,
+                written: 2 * n,
+            });
+            let gpu = Gpu {
+                busy: 0.5,
+                ..Gpu::default()
+            };
+            (s.disk, s.net) = (flow, flow);
+            s.gpu = count.map(|_| gpu);
+            m.sample(s, 0)
+        };
+        at(0, Some(0));
+        let v = at(1, Some(250));
+        assert_eq!((v.disk, v.net), (Some((1000.0, 2000.0)), v.disk));
+        assert_eq!(v.gpu.unwrap().busy, 0.5);
+        let v = at(2, None);
+        assert_eq!((v.disk, v.net), (None, None));
+        assert!(v.gpu.is_some(), "one missed reading is no reason to jump");
+        assert!((3..7).map(|i| at(i, None)).last().unwrap().gpu.is_none());
+        // Back again: the time in between is not squeezed into one refresh.
+        assert_eq!(at(7, Some(1750)).disk, None);
+        assert_eq!(at(8, Some(2000)).disk, Some((1000.0, 2000.0)));
+        // An ejected drive takes its counters with it.
+        assert_eq!(at(9, Some(10)).disk, None);
+    }
+
+    #[test]
+    fn a_program_that_keeps_a_core_busy_is_named_after_a_while() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut run = |from: u64, to: u64, stop: u64| {
+            let mut v = View::default();
+            for i in from..to {
+                let p = raw(1, "loop", Some(250 * i.min(stop)));
+                v = m.sample(sample(t0 + TICK * i as u32, 250 * i, 0, vec![p]), 0);
+            }
+            v.verdict.into_iter().map(|r| r.text).collect::<Vec<_>>()
+        };
+        let named = |texts: &[String]| {
+            texts
+                .iter()
+                .any(|t| t.contains("loop has kept a core busy"))
+        };
+        assert!(!named(&run(0, 30, 60)));
+        assert!(named(&run(30, 60, 60)));
+        assert!(!named(&run(60, 70, 60)));
+        assert_eq!(m.history.cpu.len(), 18); // one a second
+    }
+
+    #[test]
+    fn lowest_and_highest_start_again_in_what_is_shown_too() {
+        use crate::heat::tests::part;
+        use crate::sys::Kind;
+        let mut m = Model::new(true);
+        for celsius in [40.0, 70.0, 50.0] {
+            m.sensors(Sensors {
+                parts: vec![part(Kind::Cpu, "CPU", None, &[("a", celsius)])],
+                ..Sensors::default()
+            });
+        }
+        let shown = |h: &Heat| (h.cpu().unwrap().heat.low, h.cpu().unwrap().heat.high);
+        assert_eq!(shown(&m.heat), (40.0, 70.0));
+        assert_eq!(shown(&m.forget_extremes()), (50.0, 50.0));
     }
 
     /// The collector reads idle processes less often, and says so.
@@ -852,76 +834,48 @@ mod tests {
         }
     }
 
-    fn coalition(id: u64, cpu_ms: u64) -> Coalition {
-        Coalition {
-            id,
-            fresh: true,
-            cpu_ns: cpu_ms * 1_000_000,
-            disk: Flow::default(),
-        }
-    }
-
     #[test]
-    fn refused_processes_are_unknown_without_another_source() {
+    fn a_process_that_cannot_be_read_is_unknown_also_if_it_once_could() {
         let (mut m, t0) = (Model::new(true), Instant::now());
         for i in 0..9 {
+            // It works until the third sample, and becomes a zombie then.
+            let used = (i < 3).then_some(100 * u64::from(i));
             let s = sample(
                 t0 + TICK * i,
                 250 * u64::from(i),
                 0,
-                vec![raw(7, "w", None)],
+                vec![raw(7, "w", used)],
             );
             let v = m.sample(s, 0);
-            assert_eq!(
-                (cpu(&v, 7), v.procs[0].memory, v.procs[0].disk),
-                (None, None, None)
-            );
+            let p = &v.procs[0];
+            match i {
+                0 => assert_eq!(p.cpu, None),
+                1 | 2 => close(p.cpu, 0.4),
+                _ => assert_eq!((p.cpu, p.memory, p.disk), (None, None, None)),
+            }
         }
-        m.top(TopReading {
-            memory: Map::from_iter([(7, 42)]),
-            cpu: Map::from_iter([(7, 0.3)]),
-        });
-        let v = m.sample(sample(t0 + TICK * 9, 2250, 0, vec![raw(7, "w", None)]), 0);
-        close(cpu(&v, 7), 0.3);
-        assert_eq!(v.procs[0].memory, Some(42));
     }
 
+    /// What a service has written before we looked is not what it does now.
     #[test]
-    fn a_coalition_speaks_for_its_only_member_and_is_split_between_several() {
+    fn the_disk_use_of_a_service_counts_from_when_it_was_first_seen() {
         let (mut m, t0) = (Model::new(true), Instant::now());
-        let step = |m: &mut Model, i: u64| {
-            let mut procs = vec![
-                raw(0, "kernel", None),
-                raw(1, "launchd", None),
-                raw(7, "w", None),
-            ];
-            for (p, id) in procs.iter_mut().zip([1, 1, 2]) {
-                p.coalition = Some(id);
-            }
-            let mut s = sample(t0 + TICK * i as u32, 250 * i, 0, procs);
-            // A long history must not count as recent use.
-            s.coalitions = vec![
-                coalition(1, 9_000_000 + 100 * i),
-                coalition(2, 5000 + 50 * i),
-            ];
-            m.sample(s, 0)
+        let mut step = |i: u64, there: bool, disk: Option<u64>| {
+            let mut p = raw(7, "w", Some(0));
+            p.usage.as_mut().unwrap().disk = None;
+            p.service_disk = disk.map(|written| Flow { read: 0, written });
+            let procs = if there { vec![p] } else { Vec::new() };
+            let v = m.sample(sample(t0 + TICK * i as u32, 250 * i, 0, procs), 0);
+            v.procs.first().and_then(|p| p.disk)
         };
-        let v = step(&mut m, 0);
-        assert_eq!(cpu(&v, 7), None);
-        let v = step(&mut m, 1);
-        close(cpu(&v, 7), 0.2);
-        // Before top has reported, all of it is the oldest member's.
-        close(cpu(&v, 0), 0.4);
-        close(cpu(&v, 1), 0.0);
-        let find = |v: &View, pid| v.procs.iter().find(|p| p.key.pid == pid).unwrap().disk;
-        assert_eq!((find(&v, 7), find(&v, 0)), (Some(0.0), None));
-        m.top(TopReading {
-            memory: Map::default(),
-            cpu: Map::from_iter([(0, 0.3), (1, 0.1)]),
-        });
-        let v = step(&mut m, 2);
-        close(cpu(&v, 0), 0.3);
-        close(cpu(&v, 1), 0.1);
+        step(0, false, None); // so that the process is a new one
+        assert_eq!(step(1, true, Some(9_000_000)), None);
+        assert_eq!(step(2, true, Some(9_000_250)), Some(1000.0));
+        // Another process joins the service: whose use it is cannot be told.
+        assert_eq!(step(3, true, None), None);
+        assert_eq!(step(4, true, None), None);
+        assert_eq!(step(5, true, Some(9_900_000)), None);
+        assert_eq!(step(6, true, Some(9_900_250)), Some(1000.0));
     }
 
     /// A build is hundreds of compilers that each live for a moment.
@@ -960,15 +914,12 @@ mod tests {
         for i in 0..13u64 {
             // Two cores 50% busy = 1.0 cores: 0.4 process 1, 0.1 process 7,
             // 0.2 the kernel, so 0.3 went to something nobody saw.
-            let mut procs = vec![
-                raw(0, "kernel_task", None),
+            let procs = vec![
+                raw(0, "kernel_task", Some(50 * i)),
                 raw(1, "a", Some(100 * i)),
-                raw(7, "w", None),
+                raw(7, "w", Some(25 * i)),
             ];
-            procs[0].coalition = Some(1);
-            procs[2].coalition = Some(2);
-            let mut s = sample(t0 + TICK * i as u32, 250 * i, 125 * i, procs);
-            s.coalitions = vec![coalition(1, 50 * i), coalition(2, 25 * i)];
+            let s = sample(t0 + TICK * i as u32, 250 * i, 125 * i, procs);
             v = m.sample(s, 0);
         }
         close(cpu(&v, 0), 0.2);

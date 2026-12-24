@@ -1,10 +1,9 @@
-//! Resource totals per *coalition*: a launchd service together with every
-//! process it started, or an app with its helpers.
+//! Disk use per *coalition*: a launchd service together with every process it
+//! started, or an app with its helpers.
 //!
 //! The kernel tells anyone these totals, including those of system services
-//! whose processes it refuses to discuss one by one. They are the same
-//! counters `ps` and `top` are fed from, at a few microseconds per read, and
-//! they keep counting for members that have already exited.
+//! whose processes it refuses to discuss one by one. They keep counting for
+//! members that have already exited. (CPU and memory come from `ledger`.)
 //!
 //! The interface is exported by libSystem but not in the public SDK, so it is
 //! looked up at run time and everything here degrades to `None`.
@@ -18,7 +17,6 @@ type InfoFn = unsafe extern "C" fn(u64, *mut c_void, usize) -> c_int;
 const PROC_PIDCOALITIONINFO: c_int = 20;
 
 /// Leading fields of `struct coalition_resource_usage`, in 64-bit words.
-const CPU_TIME: usize = 3;
 const BYTES_READ: usize = 6;
 const BYTES_WRITTEN: usize = 7;
 
@@ -52,17 +50,14 @@ impl Coalitions {
         (n > 0 && ids[0] != 0).then_some(ids[0])
     }
 
-    /// CPU time in Mach units and bytes of disk I/O since the coalition began.
-    pub fn usage(&self, id: u64) -> Option<(u64, Flow)> {
+    /// Bytes of disk I/O since the coalition began.
+    pub fn disk(&self, id: u64) -> Option<Flow> {
         let mut words = [0u64; 64];
         // SAFETY: the kernel writes at most the size we pass.
         let rc = unsafe { self.info?(id, words.as_mut_ptr().cast(), size_of_val(&words)) };
-        (rc == 0).then(|| {
-            let disk = Flow {
-                read: words[BYTES_READ],
-                written: words[BYTES_WRITTEN],
-            };
-            (words[CPU_TIME], disk)
+        (rc == 0).then(|| Flow {
+            read: words[BYTES_READ],
+            written: words[BYTES_WRITTEN],
         })
     }
 }

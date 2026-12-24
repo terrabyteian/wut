@@ -51,11 +51,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: cargo test
-        run: cargo test
+        run: cargo test --locked
 
       # The tests cover the parts; this is the whole program on a real machine.
       - name: wut --once
-        run: cargo run --quiet -- --once
+        run: cargo run --locked --quiet -- --once

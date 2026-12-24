@@ -12,17 +12,20 @@ hopping around. Weigh every change against that:
   temperatures, built the same way; think hard before there is a third.
 - **Never invent a number.** What the system will not tell us is `None` in the
   code and `–` on screen, never 0. Estimates are marked `~`.
+- **Alone.** wut starts no other program and asks for no privileges.
 - **Cheap.** A monitor must not be what it reports. It shows its own CPU use in
   the title line; look at it before and after a change to the collector.
 
 ## Layout
 
 - `src/sys/`: the only platform code. `mod.rs` has the types a collector must
-  supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `helper.rs`) and
+  supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `ledger.rs`) and
   `linux.rs` supply them. A `Thermometer` (`smc.rs`; `hwmon.rs` with `nvml.rs`) reads the sensors
   on a thread of its own; `unix.rs` is what both do the same way, and `quiet.rs`
   decides which idle processes can go unread. Wording that differs between
   systems is in `sys::WORDS`.
+- `src/args.rs`: the command line, by hand: a library for three flags was a third of
+  the program. The binary is about 1 MB; look at its size before adding a dependency.
 - `src/identity.rs`: which app a process belongs to, and what to call it.
 - `src/model.rs`: counters to rates, and grouping. `src/heat.rs`: temperatures over
   time. No I/O in either.
@@ -32,8 +35,11 @@ hopping around. Weigh every change against that:
 
 ## Conventions
 
-- Tests are inline `mod tests`. Parsers take text, so they can be tested on
+- Tests are inline `mod tests`, except `tests/terminal.rs`, which runs the whole
+  program in a terminal of its own. Parsers take text, so they can be tested on
   fixtures; the collectors are also tested against the machine they run on.
+- Text from outside (names, paths, arguments) goes through `identity::clean` before
+  it is stored: anybody can put escape sequences in a name.
 - Every `unsafe` block has a `SAFETY:` comment. Clippy has no warnings.
 - Check a changed number against a second source: `getrusage` or `ps` for CPU,
   `iostat`, `netstat`, `/proc/meminfo`. `top` on macOS under-reads CPU.

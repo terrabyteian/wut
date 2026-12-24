@@ -1,5 +1,6 @@
 //! Linux collector: everything comes from /proc and /sys.
 
+use std::borrow::Cow;
 use std::ffi::CStr;
 use std::fmt::Write;
 use std::fs;
@@ -15,7 +16,7 @@ use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
-use crate::identity::{basename, describe, Raw};
+use crate::identity::{basename, clean, describe, Raw};
 
 /// A process keeps its pid and start time across `exec`, so an identity cached
 /// forever can go stale.
@@ -104,7 +105,6 @@ impl Collector {
             at,
             cores,
             procs,
-            coalitions: Vec::new(),
             memory,
             load: load(),
             disk: files.read(c"/proc/diskstats").and_then(|t| self.disk(t)),
@@ -148,7 +148,7 @@ impl Collector {
                 identity: known.identity.clone(),
                 usage: Some(usage),
                 fresh: known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r)),
-                coalition: None,
+                service_disk: None,
             });
         }
         all.retain(|_, k| k.seen == self.generation);
@@ -167,7 +167,8 @@ impl Collector {
         now: Nanos,
     ) -> Option<Usage> {
         let mut text = std::mem::take(&mut files.stat);
-        let found = files.read_of(pid, "stat", &mut text).and_then(Stat::parse);
+        let found = files.bytes_of(pid, "stat", &mut text);
+        let found = found.and_then(Stat::parse);
         let usage = found.map(|stat| {
             let key = ProcKey {
                 pid,
@@ -249,20 +250,15 @@ impl Collector {
         if stat.flags & PF_KTHREAD != 0 {
             return Identity {
                 group: "kernel threads".into(),
-                name: stat.comm.into(),
+                name: clean(&stat.comm).into(),
                 user,
                 ppid: stat.ppid,
                 ..Identity::default()
             };
         }
-        let args: Vec<String> = fs::read(format!("/proc/{pid}/cmdline"))
-            .unwrap_or_default()
-            .split(|&b| b == 0)
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
-        let args = &args[..args.len().saturating_sub(1)]; // after the last NUL
-                                                          // The link is only readable for our own processes; a full path in
-                                                          // argv[0] is the next best thing.
+        let args = arguments(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default());
+        // The link is only readable for our own processes; a full path in
+        // argv[0] is the next best thing.
         let path = fs::read_link(format!("/proc/{pid}/exe"))
             .map(|p| {
                 p.to_string_lossy()
@@ -280,9 +276,9 @@ impl Collector {
         let program = Some(basename(&path))
             .filter(|p| !p.is_empty() && !["busybox", "toybox", "coreutils"].contains(p));
         let (group, name, detail) = describe(&Raw {
-            comm: stat.comm,
+            comm: &stat.comm,
             path: &path,
-            args,
+            args: &args,
             responsible: None,
             program,
             home: &self.home,
@@ -291,7 +287,7 @@ impl Collector {
             group: group.into(),
             name: name.into(),
             detail: detail.into(),
-            path,
+            path: clean(&path),
             user,
             ppid: stat.ppid,
         }
@@ -309,13 +305,19 @@ impl Collector {
     }
 
     fn net(&mut self, text: &str) -> Option<Flow> {
-        netdev(text, |name| {
+        let flow = netdev(text, |name| {
             *self.links.entry(name.to_string()).or_insert_with(|| {
                 Path::new("/sys/class/net")
                     .join(name)
                     .join("device")
                     .exists()
             })
+        });
+        flow.real.or_else(|| {
+            // One that was unplugged is no reason to count something else, whose
+            // whole past would then seem to have happened just now.
+            let had_real = self.links.values().any(|real| *real);
+            flow.any.filter(|_| !had_real)
         })
     }
 }
@@ -333,18 +335,22 @@ struct Files {
 
 impl Files {
     fn read(&mut self, path: &CStr) -> Option<&str> {
-        slurp(path, &mut self.buf)
+        std::str::from_utf8(slurp(path, &mut self.buf)?).ok()
     }
 
     fn read_of<'a>(&mut self, pid: i32, name: &str, buf: &'a mut Vec<u8>) -> Option<&'a str> {
+        std::str::from_utf8(self.bytes_of(pid, name, buf)?).ok()
+    }
+
+    fn bytes_of<'a>(&mut self, pid: i32, name: &str, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         self.path.clear();
         write!(self.path, "/proc/{pid}/{name}\0").ok()?;
         slurp(CStr::from_bytes_with_nul(self.path.as_bytes()).ok()?, buf)
     }
 }
 
-/// The whole file as text, in `buf`.
-fn slurp<'a>(path: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a str> {
+/// The whole file, in `buf`.
+fn slurp<'a>(path: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     if buf.is_empty() {
         buf.resize(4096, 0);
     }
@@ -369,12 +375,23 @@ fn slurp<'a>(path: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a str> {
     };
     // SAFETY: opened above and not used afterwards.
     unsafe { libc::close(fd) };
-    std::str::from_utf8(&buf[..len]).ok().filter(|_| whole)
+    whole.then_some(&buf[..len])
+}
+
+/// Every argument ends in a NUL, except in a program that wrote its own title there.
+fn arguments(cmdline: &[u8]) -> Vec<String> {
+    if cmdline.is_empty() {
+        return Vec::new();
+    }
+    let all = cmdline.strip_suffix(b"\0").unwrap_or(cmdline);
+    all.split(|&b| b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
 }
 
 /// The fields of /proc/<pid>/stat we use.
 struct Stat<'a> {
-    comm: &'a str,
+    comm: Cow<'a, str>,
     ppid: i32,
     flags: u64,
     /// User plus system time, in clock ticks.
@@ -384,14 +401,18 @@ struct Stat<'a> {
 }
 
 impl<'a> Stat<'a> {
-    fn parse(text: &'a str) -> Option<Self> {
+    /// Bytes and not text: a name can be anything, and the kernel cuts long ones
+    /// after 15 bytes, also in the middle of a character.
+    fn parse(line: &'a [u8]) -> Option<Self> {
         // The name can contain spaces and parentheses, so find its end from the right.
-        let (open, close) = (text.find('(')?, text.rfind(')')?);
-        let f: Vec<&str> = text.get(close + 2..)?.split_ascii_whitespace().collect();
+        let open = line.iter().position(|&b| b == b'(')?;
+        let close = line.iter().rposition(|&b| b == b')')?;
+        let numbers = std::str::from_utf8(line.get(close + 2..)?).ok()?;
+        let f: Vec<&str> = numbers.split_ascii_whitespace().collect();
         // f[0] is field 3 of proc(5).
         let n = |field: usize| f.get(field - 3)?.parse::<u64>().ok();
         Some(Stat {
-            comm: text.get(open + 1..close)?,
+            comm: String::from_utf8_lossy(line.get(open + 1..close)?),
             ppid: f.get(1)?.parse().ok()?,
             flags: n(9)?,
             cpu: n(14)? + n(15)?,
@@ -429,8 +450,8 @@ fn boot_seconds() -> u64 {
 
 /// When the process that has this pid now was started.
 pub fn started(pid: i32) -> Option<u64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(Stat::parse(&text)?.start_us())
+    let line = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    Some(Stat::parse(&line)?.start_us())
 }
 
 fn cores(stat: &str) -> Vec<Ticks> {
@@ -530,9 +551,17 @@ fn diskstats(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Option<Flow> 
     sum
 }
 
-/// Physical interfaces, or in a container (which has none) all but loopback.
-fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Option<Flow> {
-    let (mut real, mut any): (Option<Flow>, Option<Flow>) = (None, None);
+/// What went through the network.
+#[derive(Default)]
+struct Traffic {
+    /// Through physical interfaces.
+    real: Option<Flow>,
+    /// Through all but loopback, which is what counts in a container.
+    any: Option<Flow>,
+}
+
+fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Traffic {
+    let mut sum = Traffic::default();
     for line in text.lines() {
         let Some((name, numbers)) = line.split_once(':') else {
             continue;
@@ -550,12 +579,12 @@ fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Option<Flow> {
             s.read += f[0];
             s.written += f[8];
         };
-        add(&mut any);
+        add(&mut sum.any);
         if is_real(name) {
-            add(&mut real);
+            add(&mut sum.real);
         }
     }
-    real.or(any)
+    sum
 }
 
 /// AMD publishes its load in sysfs. For NVIDIA see `nvml`; Intel needs root, so
@@ -662,10 +691,111 @@ mod tests {
 
     #[test]
     fn stat_survives_names_with_spaces_and_parentheses() {
-        let line = "42 (a) b (c) S 7 42 42 0 -1 2097152 1 2 3 4 150 50 9 9 20 0 1 0 12345 1 1";
+        let line = b"42 (a) b (c) S 7 42 42 0 -1 2097152 1 2 3 4 150 50 9 9 20 0 1 0 12345 1 1";
         let s = Stat::parse(line).unwrap();
-        assert_eq!((s.comm, s.ppid, s.cpu, s.start), ("a) b (c", 7, 200, 12345));
+        assert_eq!(
+            (&*s.comm, s.ppid, s.cpu, s.start),
+            ("a) b (c", 7, 200, 12345)
+        );
         assert!(s.flags & PF_KTHREAD != 0);
+        assert!(Stat::parse(b"").is_none() && Stat::parse(b"42 (sh)").is_none());
+    }
+
+    /// The kernel cuts names after 15 bytes. Whoever has one that is not text any
+    /// more must not be missing from the list, or could hide on purpose.
+    #[test]
+    fn a_name_cut_in_the_middle_of_a_character_hides_nobody() {
+        use std::os::unix::process::CommandExt;
+        let file = std::env::temp_dir().join(format!("a日本語日本語{}", std::process::id()));
+        std::os::unix::fs::symlink("/bin/sleep", &file).unwrap();
+        let mut child = std::process::Command::new(&file)
+            .arg0("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        std::thread::sleep(Duration::from_millis(100));
+        let comm = fs::read(format!("/proc/{pid}/comm")).unwrap();
+        let s = Collector::new().unwrap().sample().unwrap();
+        let found = s.procs.iter().find(|p| p.key.pid == pid);
+        let found = found.map(|p| (p.identity.name.to_string(), started(pid)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(std::str::from_utf8(&comm).is_err(), "nothing was cut");
+        let (name, start) = found.expect("it is listed");
+        assert!(name.starts_with("a日本語日") && start.is_some(), "{name}");
+    }
+
+    #[test]
+    fn arguments_with_and_without_a_last_nul() {
+        assert_eq!(arguments(b"sh\0-c\0\0"), ["sh", "-c", ""]);
+        assert_eq!(arguments(b"nginx: worker"), ["nginx: worker"]);
+        assert!(arguments(b"").is_empty());
+    }
+
+    #[test]
+    fn an_unplugged_interface_is_not_replaced_by_virtual_ones() {
+        let mut c = Collector::new().unwrap();
+        let line = |name: &str, n: u32| format!("{name}: {n} 0 0 0 0 0 0 0 {n} 0\n");
+        c.links = Map::from_iter([("eth0".to_string(), true), ("tun0".to_string(), false)]);
+        let both = line("eth0", 5) + &line("tun0", 999);
+        assert_eq!(c.net(&both).unwrap().read, 5);
+        assert_eq!(c.net(&line("tun0", 999)), None);
+        c.links.remove("eth0");
+        assert_eq!(c.net(&line("tun0", 999)).unwrap().read, 999);
+    }
+
+    #[test]
+    fn drives_are_summed_and_graphics_cards_read_from_their_files() {
+        assert_eq!(process_io("read_bytes: 5\n"), None);
+        let io = "rchar: 9\nread_bytes: 5\nwrite_bytes: 6\ncancelled_write_bytes: 0\n";
+        assert_eq!(
+            process_io(io),
+            Some(Flow {
+                read: 5,
+                written: 6
+            })
+        );
+        let dir = std::env::temp_dir().join(format!("wut-card-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let none = gpu(&dir).is_none();
+        fs::write(dir.join("gpu_busy_percent"), "42\n").unwrap();
+        fs::write(dir.join("mem_info_vram_total"), "1024\n").unwrap();
+        let card = gpu(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        let card = card.unwrap();
+        assert!(none, "a card that does not tell its load has no line");
+        assert_eq!((card.busy, card.memory_total), (0.42, Some(1024)));
+    }
+
+    #[test]
+    fn cores_of_several_kinds_are_grouped_fastest_first() {
+        let root = std::env::temp_dir().join(format!("wut-cpus-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let read = || -> Vec<(String, Vec<usize>)> {
+            let all = clusters(&root).into_iter();
+            all.map(|c| (c.name, c.cores)).collect()
+        };
+        write("system/cpu/online", "0-3\n");
+        let same = read();
+        for (id, capacity) in [(0, 400), (1, 400), (2, 1024), (3, 1024)] {
+            let file = format!("system/cpu/cpu{id}/cpu_capacity");
+            write(&file, &format!("{capacity}\n"));
+        }
+        let arm = read();
+        write("cpu_core/cpus", "0-1\n");
+        write("cpu_atom/cpus", "2-3\n");
+        let intel = read();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(same, [("".into(), vec![0, 1, 2, 3])]);
+        let named = |fast, slow| [("Performance".into(), fast), ("Efficiency".into(), slow)];
+        assert_eq!(arm, named(vec![2, 3], vec![0, 1]));
+        assert_eq!(intel, named(vec![0, 1], vec![2, 3]));
     }
 
     #[test]
@@ -718,14 +848,14 @@ mod tests {
         assert_eq!(diskstats(disks, |_| false), None);
         let net = "Inter-| x\n face |bytes\n  lo: 9 0 0 0 0 0 0 0 9 0\n eth0: 5 0 0 0 0 0 0 0 6 0\n tun0: 1 0 0 0 0 0 0 0 1 0\n";
         assert_eq!(
-            netdev(net, |n| n == "eth0"),
+            netdev(net, |n| n == "eth0").real,
             Some(Flow {
                 read: 5,
                 written: 6
             })
         );
         assert_eq!(
-            netdev(net, |_| false),
+            netdev(net, |_| false).any,
             Some(Flow {
                 read: 6,
                 written: 7

@@ -8,7 +8,6 @@
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use crate::fast::Map;
 use crate::identity::Identity;
 
 mod quiet;
@@ -18,9 +17,9 @@ pub use unix::{own_cpu_ns, signal};
 #[cfg(target_os = "macos")]
 mod coalition;
 #[cfg(target_os = "macos")]
-pub mod helper;
-#[cfg(target_os = "macos")]
 mod iokit;
+#[cfg(target_os = "macos")]
+mod ledger;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -40,13 +39,6 @@ mod nvml;
 pub use hwmon::Thermometer;
 #[cfg(target_os = "linux")]
 pub use linux::{started, Collector};
-/// Linux answers everything itself, so there is nobody to ask for help.
-#[cfg(target_os = "linux")]
-pub mod helper {
-    pub fn watch_top(_every: u32, _emit: impl Fn(super::TopReading) -> bool) {}
-    pub fn stop() {}
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!(
     "wut has no collector for this system; see src/sys/mod.rs for what a port must provide"
@@ -64,7 +56,7 @@ pub struct Words {
 pub const WORDS: Words = Words {
     memory_parts: ["apps", "wired", "packed"],
     process_memory: "physical footprint, as in Activity Monitor",
-    root_hint: "Memory of system processes updates every 10 s, or live with sudo.",
+    root_hint: "Disk use of some system processes needs sudo.",
 };
 #[cfg(not(target_os = "macos"))]
 pub const WORDS: Words = Words {
@@ -72,14 +64,6 @@ pub const WORDS: Words = Words {
     process_memory: "resident minus shared, so that apps add up",
     root_hint: "Disk use of other users' processes needs sudo.",
 };
-
-/// One report from `top`, by pid.
-pub struct TopReading {
-    /// Physical footprint in bytes.
-    pub memory: Map<i32, u64>,
-    /// Cores used since the previous report; empty in the first one.
-    pub cpu: Map<i32, f64>,
-}
 
 /// PIDs are reused, so a pid alone never identifies a process.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -118,8 +102,6 @@ pub struct Sample {
     /// Bytes (free, total) on the volume that holds user data.
     pub space: Option<(u64, u64)>,
     pub procs: Vec<RawProc>,
-    /// Totals for the coalitions that `RawProc::coalition` refers to.
-    pub coalitions: Vec<Coalition>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -184,9 +166,10 @@ pub struct RawProc {
     /// `usage` was read for this sample. If not, it repeats an earlier one,
     /// because the process has been idle.
     pub fresh: bool,
-    /// Where to look instead when `usage` is refused. Only set when every
-    /// member is refused, so the total speaks for nobody we can already see.
-    pub coalition: Option<u64>,
+    /// Where `usage` leaves out the disk: what its whole service has read and
+    /// written, if it is the only process of that. Others may have been before
+    /// it, so not all of this is its own. Only looked up if `fresh`.
+    pub service_disk: Option<Flow>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,16 +179,6 @@ pub struct Usage {
     pub footprint: u64,
     /// Can be refused even when the rest is not.
     pub disk: Option<Flow>,
-}
-
-/// What a group of processes used together, exited members included.
-#[derive(Clone, Copy, Debug)]
-pub struct Coalition {
-    pub id: u64,
-    /// As in `RawProc`.
-    pub fresh: bool,
-    pub cpu_ns: u64,
-    pub disk: Flow,
 }
 
 /// What the temperature sensors say, read by a `Thermometer`. That is a thread of
@@ -285,6 +258,38 @@ mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::Duration;
+
+    /// Something for tests to start. A program of the system's would not always do:
+    /// macOS keeps the environment of those to itself, for one.
+    #[test]
+    #[ignore = "only waits"]
+    fn waits() {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_path_cannot_carry_escape_sequences_to_the_screen() {
+        let me = std::env::current_exe().unwrap();
+        let name = format!("ev\x1b]0;x\x07il-{}", std::process::id());
+        let evil = me.with_file_name(name);
+        std::fs::hard_link(&me, &evil).unwrap();
+        let mut child = Command::new(&evil)
+            .args(["sys::tests::waits", "--exact", "--ignored"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let s = Collector::new().unwrap().sample().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_file(&evil).unwrap();
+        let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+        let id = &p.identity;
+        assert!(id.path.contains("ev]0;xil-"), "{:?}", id.path);
+        for text in [&*id.path, &id.group, &id.name, &id.detail] {
+            assert!(!text.contains(char::is_control), "{text:?}");
+        }
+    }
 
     /// The collectors skip whatever they believe has not changed. This is what
     /// they must not miss.

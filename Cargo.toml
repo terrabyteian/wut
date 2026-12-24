@@ -8,12 +8,15 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
+crossterm = { version = "0.28", default-features = false, features = ["events"] }
 libc = "0.2"
-ratatui = "0.29"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 unicode-width = "=0.2.0"
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
+strip = true
+# Also so that a panic on any thread ends the program, instead of leaving a screen
+# that has stopped moving.
+panic = "abort"

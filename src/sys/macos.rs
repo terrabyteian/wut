@@ -8,11 +8,12 @@ use anyhow::{ensure, Context, Result};
 
 use super::coalition::Coalitions;
 use super::iokit::{core_kinds, Registry};
+use super::ledger::Ledgers;
 use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
-use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
-use crate::identity::{describe, Raw};
+use crate::fast::{Clock, Map, Nanos, MS, SEC};
+use crate::identity::{clean, describe, Raw};
 
 /// `sizeof(struct kinfo_proc)` and the offsets we read, checked against the
 /// SDK headers with `offsetof`. libc does not define this struct for macOS.
@@ -82,8 +83,9 @@ struct Known {
     read_at: Option<Nanos>,
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
-    /// The kernel would not report its usage. Asked again only when the
-    /// identity is re-read, since a third of all processes always refuse.
+    /// libproc would not report its usage, so its ledger has to do. Asked again
+    /// only when the identity is re-read, since a third of all processes always
+    /// refuse.
     refused: bool,
     usage: Option<Reading<Usage>>,
     /// The UUID of its executable, which comes with its usage.
@@ -116,6 +118,7 @@ pub struct Collector {
     total_memory: u64,
     registry: Registry,
     coalitions: Coalitions,
+    ledgers: Option<Ledgers>,
     scanned_at: Instant,
     known: Map<i32, Known>,
     /// As in the last sample.
@@ -126,7 +129,6 @@ pub struct Collector {
     unsettled: bool,
     users: Map<u32, Arc<str>>,
     home: String,
-    totals: Map<u64, Option<Reading<Coalition>>>,
     responsible: Option<ResponsibleFn>,
     clock: Clock,
     quiet: Quiet,
@@ -163,6 +165,7 @@ impl Collector {
             total_memory,
             registry: Registry::new(),
             coalitions: Coalitions::new(),
+            ledgers: Ledgers::open(),
             scanned_at: Instant::now(),
             known: Map::default(),
             pids: Vec::new(),
@@ -171,7 +174,6 @@ impl Collector {
             unsettled: false,
             users: Map::default(),
             home: std::env::var("HOME").unwrap_or_default(),
-            totals: Map::default(),
             responsible,
             clock: Clock::start(),
             quiet: Quiet::default(),
@@ -202,13 +204,12 @@ impl Collector {
         }
         let at = Instant::now();
         let cores = self.cores()?;
-        let (procs, coalitions) = self.procs(&cores)?;
+        let procs = self.procs(&cores)?;
 
         Ok(Sample {
             at,
             cores,
             procs,
-            coalitions,
             memory: self.memory()?,
             load: load(),
             disk: self.registry.disk(),
@@ -286,7 +287,7 @@ impl Collector {
         })
     }
 
-    fn procs(&mut self, cores: &[Ticks]) -> Result<(Vec<RawProc>, Vec<Coalition>)> {
+    fn procs(&mut self, cores: &[Ticks]) -> Result<Vec<RawProc>> {
         let now = self.clock.now();
         let mut quiet = self.quiet;
         quiet.begin(now, cores.iter().map(|c| c.busy).sum::<u64>() * TICK);
@@ -294,82 +295,71 @@ impl Collector {
         let mut all = std::mem::take(&mut self.known);
         self.unsettled = false;
         let mut out = Vec::with_capacity(all.len());
-        let mut readable = Set::default();
+        // Per coalition, how many members there are, and whether we may read one.
+        let mut members: Map<u64, (usize, bool)> = Map::default();
+        let mut hidden = Vec::new();
         for known in all.values_mut() {
             let key = known.entry.key;
             self.identify(known, now);
-            let usage = if known.refused {
-                None
-            } else {
-                let mut image = known.image;
-                let read = || {
-                    let (usage, running) = self.usage(key.pid)?;
-                    image = Some(running);
-                    Some(usage)
-                };
-                let usage = quiet.read(&mut known.usage, |u| u.cpu_ns, read);
-                if known.image.is_some() && image != known.image {
-                    known.confirmed = false; // it called `exec`; look again
+            let (mut image, mut refused) = (known.image, known.refused);
+            let read = || {
+                if !refused {
+                    if let Some((usage, running)) = self.usage(key.pid) {
+                        image = Some(running);
+                        return Some(usage);
+                    }
+                    refused = true;
                 }
-                known.image = image;
-                usage
+                self.hidden_usage(key.pid)
             };
-            known.refused = usage.is_none();
+            let usage = quiet.read(&mut known.usage, |u| u.cpu_ns, read);
+            if known.image.is_some() && image != known.image {
+                known.confirmed = false; // it called `exec`; look again
+            }
+            (known.image, known.refused) = (image, refused);
             let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
             self.unsettled |= !known.confirmed;
-            if let (Some(id), Some(_)) = (known.coalition, usage) {
-                readable.insert(id);
+            if let Some(id) = known.coalition {
+                let (count, readable) = members.entry(id).or_default();
+                *count += 1;
+                *readable |= !refused;
+                if refused && fresh {
+                    hidden.push((out.len(), id));
+                }
             }
             out.push(RawProc {
                 key,
                 identity: known.identity.clone(),
                 usage,
                 fresh,
-                coalition: known.coalition,
+                service_disk: None,
             });
         }
         self.known = all;
-
-        let mut old = std::mem::take(&mut self.totals);
-        for p in &mut out {
-            p.coalition = p
-                .coalition
-                .filter(|id| p.usage.is_none() && !readable.contains(id));
-            let Some(id) = p.coalition else { continue };
-            let known = self.totals.contains_key(&id) || {
-                let mut slot = old.remove(&id).flatten();
-                let read = || {
-                    let (ticks, disk) = self.coalitions.usage(id)?;
-                    Some(Coalition {
-                        id,
-                        fresh: true,
-                        cpu_ns: self.nanoseconds(ticks),
-                        disk,
-                    })
-                };
-                let found = quiet.read(&mut slot, |c| c.cpu_ns, read).is_some();
-                if found {
-                    self.totals.insert(id, slot);
-                }
-                found
-            };
-            if !known {
-                p.coalition = None;
+        self.quiet = quiet;
+        // Nothing says how a coalition's disk use divides, but most have one member.
+        for (at, id) in hidden {
+            if members.get(&id) == Some(&(1, false)) {
+                out[at].service_disk = self.coalitions.disk(id);
             }
         }
-        self.quiet = quiet;
-        let totals = self.totals.values().flatten().map(|r| Coalition {
-            fresh: quiet.is_fresh(r),
-            ..r.value
-        });
-        let totals = totals.collect();
-        Ok((out, totals))
+        Ok(out)
     }
 
     /// CPU times come in Mach time units: 125/3 ns each on Apple Silicon.
     /// Taking them for nanoseconds would under-report CPU about 42 times.
     fn nanoseconds(&self, ticks: u64) -> u64 {
         (u128::from(ticks) * u128::from(self.timebase.0) / u128::from(self.timebase.1)) as u64
+    }
+
+    /// What anybody may know. Disk use is not part of it.
+    fn hidden_usage(&self, pid: i32) -> Option<Usage> {
+        let (ticks, footprint) = self.ledgers.as_ref()?.of(pid)?;
+        Some(Usage {
+            cpu_ns: self.nanoseconds(ticks),
+            footprint,
+            disk: None,
+        })
     }
 
     /// Also says which executable is running.
@@ -491,7 +481,7 @@ impl Collector {
             group: group.into(),
             name: name.into(),
             detail: detail.into(),
-            path,
+            path: clean(&path),
             user,
             ppid: entry.ppid,
         }
@@ -520,7 +510,8 @@ impl Collector {
     }
 }
 
-/// Layout: argc, executable path, NUL padding, then argc NUL-terminated strings.
+/// Layout: argc, executable path, NULs up to a multiple of 8 bytes from where the
+/// path began, then argc NUL-terminated strings.
 fn parse_args(buf: &[u8]) -> Vec<String> {
     let Some((argc, rest)) = buf.split_first_chunk::<4>() else {
         return Vec::new();
@@ -529,10 +520,12 @@ fn parse_args(buf: &[u8]) -> Vec<String> {
     let Some(path_end) = rest.iter().position(|&b| b == 0) else {
         return Vec::new();
     };
-    let rest = &rest[path_end..];
-    let Some(start) = rest.iter().position(|&b| b != 0) else {
+    // Not the first byte that is not NUL: an empty argv[0] would be taken for
+    // padding, and the count below would then reach into the environment.
+    let start = (path_end + 1).next_multiple_of(8);
+    if start >= rest.len() {
         return Vec::new();
-    };
+    }
     // Everything after argc strings is the environment, which must not be shown.
     rest[start..]
         .split(|&b| b == 0)
@@ -832,9 +825,34 @@ mod tests {
     #[test]
     fn args_stop_before_the_environment() {
         let mut b = 2i32.to_ne_bytes().to_vec();
-        b.extend(b"/bin/x\0\0\0\0x\0--flag\0SECRET=1\0");
+        b.extend(b"/bin/x\0\0x\0--flag\0SECRET=1\0");
         assert_eq!(parse_args(&b), ["x", "--flag"]);
         assert!(parse_args(&[1, 0]).is_empty());
+        assert!(parse_args(b"\x01\0\0\0/bin/x\0").is_empty());
+        // A program can be started with an empty name.
+        let mut b = 2i32.to_ne_bytes().to_vec();
+        b.extend(b"/bin/xyz\0\0\0\0\0\0\0\0\0--flag\0SECRET=1\0");
+        assert_eq!(parse_args(&b), ["", "--flag"]);
+    }
+
+    /// The same as above, against the layout this macOS really uses.
+    #[test]
+    fn the_environment_of_a_nameless_program_stays_private() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg0("")
+            .args(["sys::tests::waits", "--exact", "--ignored"])
+            .env_clear()
+            .env("SECRET", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut c = Collector::new().unwrap();
+        let args = c.args(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let want = ["", "sys::tests::waits", "--exact", "--ignored"];
+        assert_eq!(args, want);
     }
 
     #[test]
@@ -842,6 +860,42 @@ mod tests {
         assert_eq!(advance(100, 250), 150);
         assert_eq!(advance(u64::from(u32::MAX) - 9, 5), 15);
         assert_eq!(advance(5_000_000_000, 10), 0);
+    }
+
+    /// Where both can be read, they have to agree, or programs of ours and of the
+    /// system's could not be compared.
+    #[test]
+    fn ledgers_agree_with_libproc() {
+        let c = Collector::new().unwrap();
+        let me = std::process::id() as i32;
+        let work = Instant::now();
+        while work.elapsed() < Duration::from_millis(300) {
+            std::hint::black_box(0);
+        }
+        // Other tests allocate in the meantime.
+        let (ledger, libproc) = (c.hidden_usage(me).unwrap(), c.usage(me).unwrap().0);
+        let ratio = |a: u64, b: u64| a as f64 / b as f64;
+        let memory = ratio(ledger.footprint, libproc.footprint);
+        assert!((0.8..1.25).contains(&memory), "{ledger:?} {libproc:?}");
+        let cpu = ratio(ledger.cpu_ns, libproc.cpu_ns);
+        assert!((0.8..1.1).contains(&cpu), "{ledger:?} {libproc:?}");
+        assert!(c.usage(1).is_none() || unix::is_root());
+    }
+
+    #[test]
+    fn every_process_of_the_system_has_figures() {
+        let s = Collector::new().unwrap().sample().unwrap();
+        for pid in [0, 1] {
+            let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+            assert!(p.usage.unwrap().footprint > 0, "{pid}");
+        }
+        // Zombies have none, and there are few of those.
+        let unknown = s.procs.iter().filter(|p| p.usage.is_none()).count();
+        assert!(
+            unknown * 20 < s.procs.len(),
+            "{unknown} of {}",
+            s.procs.len()
+        );
     }
 
     /// Guards the timebase conversion and the struct offsets on real hardware.

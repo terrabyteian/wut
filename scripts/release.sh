@@ -274,8 +274,8 @@ if $SKIP_CHECKS; then
   step "Skipping fmt/clippy/test (--skip-checks)"
 else
   step "cargo fmt --check";  cargo fmt --all -- --check
-  step "cargo clippy";       cargo clippy --workspace --all-targets -- -D warnings
-  step "cargo test";         cargo test --workspace
+  step "cargo clippy";       cargo clippy --locked --workspace --all-targets -- -D warnings
+  step "cargo test";         cargo test --locked --workspace
 fi
 
 # ---------------------------------------------------------------------------
@@ -288,10 +288,10 @@ ARCHIVES=()
 for target in "${TARGETS[@]}"; do
   if [[ "$target" == *apple-darwin ]]; then
     step "Building ${target} (native)"
-    cargo build --release --target "$target"
+    cargo build --locked --release --target "$target"
   else
     step "Building ${target} (cargo zigbuild)"
-    cargo zigbuild --release --target "$target"
+    cargo zigbuild --locked --release --target "$target"
   fi
 
   binary="target/${target}/release/${BINARY}"

@@ -88,19 +88,18 @@ A part near the limit it reports also shows up in the top line of the usage scre
 
 ### Without root
 
-**macOS** hides the usage of other users' processes one by one, WindowServer
-included. wut reads their CPU and disk use, live, from the totals the kernel
-keeps per service. Where a few hidden processes share one total (the kernel and
-`launchd`, for example) it is split in the proportions `top` last saw, and their
-disk use stays unknown. Their memory comes from a background `top` every ten
-seconds.
+**macOS** will not hand out the usage of other users' processes, WindowServer
+included, the usual way. wut reads their CPU time and memory from the accounts the
+kernel keeps of every process, as live as those of your own. Their disk use is only
+known per service, so where hidden processes share one (the kernel and `launchd`, for
+example) it stays unknown.
 
 **Linux** hides only the disk use of other users' processes. GPU load is shown
 for AMD, and for NVIDIA with its own driver; Intel's needs root.
 
 ## Cost
 
-About 2% of one core at 4 refreshes per second and 1% at one, everything
+About 1.5% of one core at 4 refreshes per second and 1% at one, everything
 included, with a thousand processes on an M5 Pro under macOS. `top` takes 8% at one per
 second. The title line shows what wut is using right now.
 

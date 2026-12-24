@@ -7,6 +7,7 @@
 
 use std::io::{self, stdout, BufWriter, Stdout};
 
+use crossterm::cursor::Show;
 use crossterm::execute;
 use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -26,6 +27,12 @@ impl Screen {
     /// Takes over the terminal; `ratatui::restore` gives it back.
     pub fn open() -> io::Result<Self> {
         drop(ratatui::try_init()?);
+        // That also gives the terminal back in a panic, but not the cursor.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(stdout(), Show);
+            hook(info);
+        }));
         // Enough for any frame, so the terminal never shows half of one.
         let out = BufWriter::with_capacity(1 << 16, stdout());
         let mut terminal = CrosstermBackend::new(out);
