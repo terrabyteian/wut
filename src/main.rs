@@ -54,6 +54,7 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let collector = Collector::new()?;
     let host = collector.host();
+    let model = Model::new(host.sees_everything);
     // Even as root: only `top` can tell the kernel and launchd apart.
     let top = tx.clone();
     let every = if cli.once { 2 } else { 10 };
@@ -61,7 +62,7 @@ fn main() -> Result<()> {
     let pace = collect(collector, cli.interval, tx.clone());
 
     if cli.once {
-        let result = once(&rx);
+        let result = once(&rx, model);
         sys::helper::stop();
         return result;
     }
@@ -83,7 +84,13 @@ fn main() -> Result<()> {
         STOP.store(true, Ordering::Relaxed); // the terminal is gone
     });
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, App::new(host, cli.interval), &rx, &pace);
+    let result = run(
+        &mut terminal,
+        App::new(host, cli.interval),
+        model,
+        &rx,
+        &pace,
+    );
     ratatui::restore();
     sys::helper::stop();
     result
@@ -122,10 +129,10 @@ fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Send
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     mut app: App,
+    mut model: Model,
     rx: &mpsc::Receiver<Msg>,
     pace: &Sender<u64>,
 ) -> Result<()> {
-    let mut model = Model::new();
     terminal.draw(|f| ui::draw(f, &mut app))?;
     while !STOP.load(Ordering::Relaxed) {
         let mut next = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -195,8 +202,7 @@ fn stop(name: &str, targets: &[sys::ProcKey], force: bool) -> String {
     }
 }
 
-fn once(rx: &mpsc::Receiver<Msg>) -> Result<()> {
-    let mut model = Model::new();
+fn once(rx: &mpsc::Receiver<Msg>, mut model: Model) -> Result<()> {
     let mut view = View::default();
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {

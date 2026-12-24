@@ -8,7 +8,11 @@
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use crate::fast::Map;
 use crate::identity::Identity;
+
+mod unix;
+pub use unix::{own_cpu_ns, signal};
 
 #[cfg(target_os = "macos")]
 mod coalition;
@@ -19,14 +23,52 @@ mod iokit;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use helper::TopReading;
-#[cfg(target_os = "macos")]
-pub use macos::{own_cpu_ns, signal, Collector};
+pub use macos::{started, Collector};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{started, Collector};
+/// Linux answers everything itself, so there is nobody to ask for help.
+#[cfg(target_os = "linux")]
+pub mod helper {
+    pub fn watch_top(_every: u32, _emit: impl Fn(super::TopReading) -> bool) {}
+    pub fn stop() {}
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!(
-    "wut only has a macOS collector so far; see src/sys/mod.rs for what a port must provide"
+    "wut has no collector for this system; see src/sys/mod.rs for what a port must provide"
 );
+
+/// What the same figure is called, or means, on each system.
+pub struct Words {
+    /// The parts of used memory, in the order they are drawn.
+    pub memory_parts: [&'static str; 3],
+    pub process_memory: &'static str,
+    pub root_hint: &'static str,
+}
+
+#[cfg(target_os = "macos")]
+pub const WORDS: Words = Words {
+    memory_parts: ["apps", "wired", "packed"],
+    process_memory: "physical footprint, as in Activity Monitor",
+    root_hint: "Memory of system processes updates every 10 s, or live with sudo.",
+};
+#[cfg(not(target_os = "macos"))]
+pub const WORDS: Words = Words {
+    memory_parts: ["apps", "kernel", "packed"],
+    process_memory: "resident minus shared, so that apps add up",
+    root_hint: "Disk use of other users' processes needs sudo.",
+};
+
+/// One report from `top`, by pid.
+pub struct TopReading {
+    /// Physical footprint in bytes.
+    pub memory: Map<i32, u64>,
+    /// Cores used since the previous report; empty in the first one.
+    pub cpu: Map<i32, f64>,
+}
 
 /// PIDs are reused, so a pid alone never identifies a process.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -42,6 +84,8 @@ pub struct Host {
     pub clusters: Vec<Cluster>,
     pub boot: SystemTime,
     pub is_root: bool,
+    /// Whether every process that can use the CPU is visible to us.
+    pub sees_everything: bool,
 }
 
 /// Cores of one kind, fastest kind first.
@@ -71,6 +115,8 @@ pub struct Sample {
 pub struct Ticks {
     pub busy: u64,
     pub total: u64,
+    /// The part of `busy` that belongs to no process.
+    pub interrupts: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -130,9 +176,10 @@ pub struct RawProc {
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
     pub cpu_ns: u64,
-    /// Physical footprint, the number Activity Monitor calls "Memory".
+    /// Memory that would come back if the process quit; see `WORDS`.
     pub footprint: u64,
-    pub disk: Flow,
+    /// Can be refused even when the rest is not.
+    pub disk: Option<Flow>,
 }
 
 /// What a group of processes used together, exited members included.

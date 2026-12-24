@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::coalition::Coalitions;
 use super::iokit::{core_kinds, Registry};
+use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Map, Set};
 use crate::identity::{describe, Raw};
@@ -159,8 +160,8 @@ impl Collector {
             chip: sysctl_text(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into()),
             clusters: clusters(),
             boot,
-            // SAFETY: no preconditions.
-            is_root: unsafe { libc::geteuid() } == 0,
+            is_root: unix::is_root(),
+            sees_everything: true,
         }
     }
 
@@ -171,16 +172,14 @@ impl Collector {
         }
         let at = Instant::now();
         let (procs, coalitions) = self.procs()?;
-        let mut load = [0.0; 3];
-        // SAFETY: room for the three values requested.
-        unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+
         Ok(Sample {
             at,
             cores: self.cores()?,
             procs,
             coalitions,
             memory: self.memory()?,
-            load,
+            load: load(),
             disk: self.registry.disk(),
             net: self.net.read(),
             gpu: self.registry.gpu(),
@@ -214,6 +213,7 @@ impl Collector {
                     Ticks {
                         busy: total - idle,
                         total,
+                        interrupts: 0, // part of kernel_task
                     }
                 })
                 .collect();
@@ -339,10 +339,10 @@ impl Collector {
         Some(Usage {
             cpu_ns: self.nanoseconds(r.ri_user_time + r.ri_system_time),
             footprint: r.ri_phys_footprint,
-            disk: Flow {
+            disk: Some(Flow {
                 read: r.ri_diskio_bytesread,
                 written: r.ri_diskio_byteswritten,
-            },
+            }),
         })
     }
 
@@ -405,6 +405,7 @@ impl Collector {
             path: &path,
             args: &args,
             responsible: responsible.as_deref(),
+            program: None,
             home: &self.home,
         });
         let uid = i32_at(k, kinfo::UID) as u32;
@@ -518,19 +519,6 @@ fn pid_path(pid: i32) -> String {
     // SAFETY: the buffer has the size we pass.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
-}
-
-fn user_name(uid: u32) -> String {
-    // SAFETY: only the collector thread calls getpwuid, and the name is copied
-    // before anything else can overwrite the static buffer.
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() {
-            uid.to_string()
-        } else {
-            CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
-        }
-    }
 }
 
 /// Reads a fixed-size sysctl; `None` if it is missing or has another size.
@@ -706,61 +694,23 @@ fn advance(last: u64, now: u64) -> u64 {
     }
 }
 
-/// CPU time used by this process and the helpers it has waited for.
-pub fn own_cpu_ns() -> u64 {
-    [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]
-        .into_iter()
-        .map(|who| {
-            // SAFETY: zeroed is valid for rusage and the pointer is to a local.
-            let r = unsafe {
-                let mut r: libc::rusage = std::mem::zeroed();
-                libc::getrusage(who, &mut r);
-                r
-            };
-            [r.ru_utime, r.ru_stime]
-                .iter()
-                .map(|t| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000)
-                .sum::<u64>()
-        })
-        .sum()
-}
-
-/// Signals a process only if the pid still belongs to the process that was on screen.
-pub fn signal(key: ProcKey, signal: c_int) -> Result<(), String> {
-    if key.pid <= 1 {
-        return Err("refusing to signal the system".into());
-    }
-    let mut mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        key.pid,
-    ];
+/// When the process that has this pid now was started.
+pub fn started(pid: i32) -> Option<u64> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut buf = [0u8; kinfo::SIZE];
     let mut len = buf.len();
-    // SAFETY: `len` is the buffer's real size; kill takes plain integers.
-    unsafe {
-        let rc = libc::sysctl(
+    // SAFETY: `len` is the buffer's real size.
+    let rc = unsafe {
+        libc::sysctl(
             mib.as_mut_ptr(),
             4,
             buf.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
             0,
-        );
-        if rc != 0 || len != kinfo::SIZE || start_us(&buf) != key.start_us {
-            return Err("already gone".into());
-        }
-        if libc::kill(key.pid, signal) != 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(match e.raw_os_error() {
-                Some(libc::EPERM) => "not permitted, try sudo wut".into(),
-                Some(libc::ESRCH) => "already gone".into(),
-                _ => e.to_string(),
-            });
-        }
-    }
-    Ok(())
+        )
+    };
+    (rc == 0 && len == kinfo::SIZE).then(|| start_us(&buf))
 }
 
 #[cfg(test)]
@@ -812,13 +762,13 @@ mod tests {
     fn a_busy_thread_reads_as_the_cpu_time_it_used() {
         let mut c = Collector::new().unwrap();
         let me = std::process::id() as i32;
-        let before = (c.usage(me).unwrap().cpu_ns, own_cpu_ns());
+        let before = (c.usage(me).unwrap().cpu_ns, unix::own_cpu_ns());
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(300) {
             std::hint::black_box(0);
         }
         let native = c.usage(me).unwrap().cpu_ns - before.0;
-        let posix = own_cpu_ns() - before.1;
+        let posix = unix::own_cpu_ns() - before.1;
         let off = (native as f64 / posix as f64 - 1.0).abs();
         assert!(
             off < 0.05,

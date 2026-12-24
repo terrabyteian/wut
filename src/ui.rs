@@ -19,7 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, Row, Sort, IDLE};
 use crate::format::{bytes, decimal, duration, percent};
 use crate::model::{group, Group, Tone};
-use crate::sys::Pressure;
+use crate::sys::{Pressure, WORDS};
 
 const APPS: Color = Color::Blue;
 const WIRED: Color = Color::Cyan;
@@ -334,11 +334,11 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
         Pressure::Critical => memory.push(vec![Span::from("  critical pressure").red().bold()]),
     }
     if named {
-        for (name, n, color) in [
-            ("apps", m.app, APPS),
-            ("wired", m.wired, WIRED),
-            ("packed", m.compressed, COMPRESSED),
-        ] {
+        let parts = [(m.app, APPS), (m.wired, WIRED), (m.compressed, COMPRESSED)];
+        for (name, (n, color)) in WORDS.memory_parts.into_iter().zip(parts) {
+            if n == 0 {
+                continue;
+            }
             memory.push(vec![Span::from(format!("  {name} {}", bytes(n))).fg(color)]);
         }
     } else {
@@ -364,9 +364,8 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
         let text = format!("{} free of {}", decimal(free as f64), decimal(total as f64));
         disk_detail.push(vec![Span::raw(text)]);
     }
-    let gpu = v.gpu.unwrap_or_default();
 
-    vec![
+    let mut all = vec![
         line(
             "CPU",
             full(v.cpu(), vec![(v.cpu(), load_color(v.cpu()))]),
@@ -387,15 +386,6 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
             past(&v.history.memory, 1.0, |_| APPS),
         ),
         line(
-            "GPU",
-            full(gpu.busy, vec![(gpu.busy, load_color(gpu.busy))]),
-            vec![vec![Span::raw(format!(
-                "{} of memory in use",
-                bytes(gpu.memory)
-            ))]],
-            past(&v.history.gpu, 1.0, load_color),
-        ),
-        line(
             "Disk",
             flow(("read", disk.0), ("write", disk.1)),
             disk_detail,
@@ -413,7 +403,23 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
             )]],
             past(&v.history.net, peak(&v.history.net), |_| FLOW),
         ),
-    ]
+    ];
+    // Better no line than a load we cannot read.
+    if let Some(gpu) = v.gpu {
+        all.insert(
+            2,
+            line(
+                "GPU",
+                full(gpu.busy, vec![(gpu.busy, load_color(gpu.busy))]),
+                vec![vec![Span::raw(format!(
+                    "{} of memory in use",
+                    bytes(gpu.memory)
+                ))]],
+                past(&v.history.gpu, 1.0, load_color),
+            ),
+        );
+    }
+    all
 }
 
 // ── Who is responsible ──
@@ -834,10 +840,9 @@ fn draw_help(f: &mut Frame, app: &App) {
     let mut lines = vec![
         item("100% CPU", "one core kept busy; a program can use several"),
         item("CPU, disk", "averages over the last second"),
-        item("Memory", "physical footprint, as in Activity Monitor"),
-        item("packed", "space taken by compressed memory"),
+        item("Memory", WORDS.process_memory),
         item("~", "estimated: CPU time that no visible process used"),
-        item("–", "unknown: macOS will not say without sudo"),
+        item("–", "unknown: the system will not say without sudo"),
         Line::default(),
         item("↑ ↓  j k", "select, and hold rows still"),
         item("enter  ← →", "open or close an app's processes"),
@@ -851,10 +856,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     ];
     if !app.host.is_root {
         lines.push(Line::default());
-        lines.push(Line::styled(
-            "Memory of system processes updates every 10 s, or live with sudo.",
-            dim(),
-        ));
+        lines.push(Line::styled(WORDS.root_hint, dim()));
     }
     dialog(f, "Help", lines);
 }

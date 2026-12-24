@@ -1,10 +1,29 @@
 # wut
 
 **What is my machine doing, and who is responsible?** One screen, readable at a
-glance, no tabs. macOS on Apple Silicon for now.
+glance, no tabs. For macOS on Apple Silicon, and Linux on x86_64 and arm64.
+
+Docs: <https://terrabyteian.github.io/wut/>
+
+## Install
 
 ```sh
-cargo run --release        # or: cargo install --path .
+brew install terrabyteian/tap/wut
+```
+
+Or without Homebrew, into `~/.local/bin`, checked against the release's
+SHA-256 sums:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/terrabyteian/wut/master/install.sh | sh
+```
+
+Or from source: `cargo install --git https://github.com/terrabyteian/wut`.
+The Linux binaries need glibc, so on Alpine build from source.
+
+## Use
+
+```sh
 wut                        # live, 4 refreshes per second
 wut --interval 100         # faster
 wut --once                 # one plain-text report, for scripts
@@ -33,23 +52,35 @@ wut --once                 # one plain-text report, for scripts
 
 ## What the numbers mean
 
-- **CPU**: 100% is one core. Always an average over the last second , however fast the screen refreshes.
-- **Memory**: physical footprint, the figure Activity Monitor shows, not RSS.
-  The machine's total is apps + wired + compressed; file cache counts as
-  available.
-- **`–`** means macOS will not say. It is never shown as 0.
+- **CPU**: 100% is one core. Always an average over the last second, however fast the screen refreshes.
+- **Memory**: what would come back if the process quit. On macOS that is the
+  physical footprint, the figure Activity Monitor shows; on Linux it is
+  resident minus shared memory. Neither is RSS, which counts shared libraries
+  once per process. File cache counts as available in the machine's total.
+- **`–`** means the system will not say. It is never shown as 0.
 - **short-lived processes** (`~`) is CPU time that no visible process used:
-  programs that started and finished between two refreshes, as in a build.
+  programs that started and finished between two refreshes, as in a build. In a
+  container it reads **hidden processes**, because there it is mostly the rest
+  of the machine.
 
-Without root, macOS hides the usage of other users' processes one by one,
-WindowServer included. wut reads their CPU and disk use, live, from the totals
-the kernel keeps per service. Where a few hidden processes share one total (the
-kernel and `launchd`, for example) it is split in the proportions `top` last
-saw, and their disk use stays unknown. Their memory comes from a background
-`top` every ten seconds.
+### Without root
+
+**macOS** hides the usage of other users' processes one by one, WindowServer
+included. wut reads their CPU and disk use, live, from the totals the kernel
+keeps per service. Where a few hidden processes share one total (the kernel and
+`launchd`, for example) it is split in the proportions `top` last saw, and their
+disk use stays unknown. Their memory comes from a background `top` every ten
+seconds.
+
+**Linux** hides only the disk use of other users' processes. GPU load is shown
+where the driver publishes it in `/sys`, which is AMD only.
 
 ## Cost
 
 About 3% of one core at 4 refreshes per second and 1% at one, everything
-included, with a thousand processes on an M5 Pro. `top` takes 8% at one per
+included, with a thousand processes on an M5 Pro under macOS. `top` takes 8% at one per
 second. The title line shows what wut is using right now.
+
+## License
+
+MIT or Apache-2.0, at your choice.

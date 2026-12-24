@@ -573,6 +573,7 @@ pub mod tests {
             ],
             boot: SystemTime::now() - Duration::from_secs(1_900_000),
             is_root: false,
+            sees_everything: true,
         }
     }
 

@@ -11,15 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use super::TopReading;
 use crate::fast::Map;
-
-/// One report from `top`, by pid.
-pub struct TopReading {
-    /// Physical footprint in bytes.
-    pub memory: Map<i32, u64>,
-    /// Cores used since the previous report; empty in the first one.
-    pub cpu: Map<i32, f64>,
-}
 
 static TOP: Mutex<Option<Child>> = Mutex::new(None);
 

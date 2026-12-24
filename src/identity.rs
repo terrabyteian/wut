@@ -28,6 +28,9 @@ pub struct Raw<'a> {
     pub args: &'a [String],
     /// Path of the process macOS holds responsible for this one.
     pub responsible: Option<&'a str>,
+    /// The executable's name, where helpers rename themselves but keep it, as
+    /// Firefox's do on Linux.
+    pub program: Option<&'a str>,
     pub home: &'a str,
 }
 
@@ -37,21 +40,25 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
     let argv0 = raw.args.first().map(|a| basename(a)).unwrap_or("");
     let name = own_name(raw.comm, exe, argv0);
 
-    let script = if is_interpreter(&name) {
+    let program = raw
+        .program
+        .filter(|p| !looks_like_version(p))
+        .unwrap_or(&name);
+    let script = if is_interpreter(program) {
         script(raw.args)
     } else {
         None
     };
     let group = match (&script, app_bundle(raw.path)) {
         // Before the bundle check: Homebrew's python lives inside a Python.app.
-        (Some(script), _) => format!("{name} {script}"),
-        (None, _) if is_interpreter(&name) => name.clone(),
+        (Some(script), _) => format!("{program} {script}"),
+        (None, _) if is_interpreter(program) => program.to_string(),
         (None, Some(app)) => app.to_string(),
         (None, None) => raw
             .responsible
             .filter(|_| raw.path.contains(".xpc/"))
             .and_then(app_bundle)
-            .map_or_else(|| name.clone(), str::to_string),
+            .map_or_else(|| program.to_string(), str::to_string),
     };
 
     let detail = if raw.args.len() > 1 {
@@ -90,11 +97,14 @@ pub fn basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn looks_like_version(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_digit()) && s.contains('.')
+}
+
 fn own_name(comm: &str, exe: &str, argv0: &str) -> String {
     // Versioned installs (".../claude/versions/2.1.3") name the file after the
     // version; what the user typed is the useful name.
-    let looks_like_version =
-        |s: &str| s.starts_with(|c: char| c.is_ascii_digit()) && s.contains('.');
+
     let best = if !exe.is_empty() && !looks_like_version(exe) && exe.starts_with(comm) {
         exe // the untruncated form of comm
     } else if looks_like_version(comm) && !argv0.is_empty() {
@@ -123,7 +133,8 @@ fn is_interpreter(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("python")
         || [
-            "node", "bun", "deno", "ruby", "perl", "java", "php", "bash", "sh", "zsh", "fish",
+            "node", "bun", "deno", "ruby", "perl", "java", "php", "bash", "dash", "ash", "sh",
+            "zsh", "fish",
         ]
         .contains(&n.as_str())
 }
@@ -167,6 +178,7 @@ mod tests {
             path,
             args: &args,
             responsible,
+            program: None,
             home: "/Users/me",
         });
         (group, name)
@@ -239,8 +251,29 @@ mod tests {
             path: "/bin/x",
             args: &args,
             responsible: None,
+            program: None,
             home: "/Users/me",
         };
         assert_eq!(describe(&raw).2, "a [31mb ~/f");
+    }
+
+    #[test]
+    fn helpers_that_rename_themselves_stay_with_their_program() {
+        let named = |comm, program, args: &[String]| {
+            let raw = Raw {
+                comm,
+                path: "/usr/lib/x",
+                args,
+                responsible: None,
+                program: Some(program),
+                home: "",
+            };
+            let (group, name, _) = describe(&raw);
+            (group, name)
+        };
+        let got = named("Isolated Web Co", "firefox", &[]);
+        assert_eq!(got, ("firefox".into(), "Isolated Web Co".into()));
+        let args = ["node".to_string(), "/srv/api/server.js".to_string()];
+        assert_eq!(named("MainThread", "node", &args).0, "node server.js");
     }
 }

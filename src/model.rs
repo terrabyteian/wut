@@ -325,7 +325,16 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new() -> Self {
+    /// `sees_everything`: see `Host`.
+    pub fn new(sees_everything: bool) -> Self {
+        let (unseen, why) = if sees_everything {
+            ("short-lived processes", "gone before they could be seen")
+        } else {
+            (
+                "hidden processes",
+                "outside this container, or not ours to see",
+            )
+        };
         Model {
             first: None,
             previous: None,
@@ -344,9 +353,9 @@ impl Model {
                 cpu: Map::default(),
             },
             unseen: Arc::new(Identity {
-                group: "short-lived processes".into(),
-                name: "short-lived processes".into(),
-                detail: "gone before they could be seen".into(),
+                group: unseen.into(),
+                name: unseen.into(),
+                detail: why.into(),
                 ..Identity::default()
             }),
         }
@@ -371,16 +380,20 @@ impl Model {
             let total = b.total.saturating_sub(a.total);
             (total > 0).then(|| b.busy.saturating_sub(a.busy) as f64 / total as f64)
         };
+        // Handling interrupts keeps a core busy but is no process's doing.
+        let owned = |series: &Series<Ticks>| {
+            let (_, b) = series.last()?;
+            let (_, a) = series.base(now, SLOW_WINDOW)?;
+            let total = b.total.saturating_sub(a.total);
+            let owned = |t: Ticks| t.busy - t.interrupts;
+            (total > 0).then(|| owned(b).saturating_sub(owned(a)) as f64 / total as f64)
+        };
         let cores: Vec<f64> = self
             .cores
             .iter()
             .map(|c| share(c, WINDOW).unwrap_or(0.0))
             .collect();
-        let slow_busy: f64 = self
-            .cores
-            .iter()
-            .map(|c| share(c, SLOW_WINDOW).unwrap_or(0.0))
-            .sum();
+        let slow_busy: f64 = self.cores.iter().map(|c| owned(c).unwrap_or(0.0)).sum();
 
         if let Some(f) = s.disk {
             // An ejected drive takes its counters with it; start over.
@@ -484,10 +497,12 @@ impl Model {
             }
             if let Some(u) = p.usage {
                 t.push_cpu(now, u.cpu_ns);
-                if let (None, Some(birth)) = (t.disk.last(), t.born_after) {
-                    t.disk.push(birth, Flow::default(), WINDOW);
+                if let Some(disk) = u.disk {
+                    if let (None, Some(birth)) = (t.disk.last(), t.born_after) {
+                        t.disk.push(birth, Flow::default(), WINDOW);
+                    }
+                    t.disk.push(now, disk, WINDOW);
                 }
-                t.disk.push(now, u.disk, WINDOW);
                 t.memory = Some(u.footprint);
             } else if let Some(m) = self.top.memory.get(&p.key.pid) {
                 t.memory = Some(*m);
@@ -538,8 +553,9 @@ impl Model {
     /// started and finished between two samples, typical of builds and scripts;
     /// leaving it out would make the list quietly not add up.
     fn account_for_the_rest(&self, procs: &mut Vec<Proc>, busy: f64, now: Instant, first: Instant) {
-        // Without the kernel's share the difference would say nothing.
-        if !procs.iter().any(|p| p.key.pid == 0 && p.cpu.is_some()) {
+        // Without the kernel's share the difference would say nothing. (Linux
+        // has no process 0; its kernel threads are processes like any other.)
+        if procs.is_empty() || procs.iter().any(|p| p.key.pid == 0 && p.cpu.is_none()) {
             return;
         }
         let own = self.tracked.iter().filter_map(|(key, t)| match t.source {
@@ -624,7 +640,7 @@ fn verdict(v: &View, groups: &[Group], pinned: Option<(String, Duration)>) -> Ve
 
     let busy = v.busy_cores();
     let (tone, state) = match v.cpu() {
-        c if c < 0.10 => (Tone::Calm, "CPU mostly idle"),
+        c if c < 0.10 => (Tone::Calm, "CPU nearly idle"),
         c if c < 0.50 => (Tone::Calm, "CPU has room"),
         c if c < 0.85 => (Tone::Notice, "CPU busy"),
         _ => (Tone::Alarm, "CPU maxed out"),
@@ -707,7 +723,7 @@ mod tests {
             usage: cpu_ms.map(|ms| Usage {
                 cpu_ns: ms * 1_000_000,
                 footprint: 1 << 20,
-                disk: Flow::default(),
+                disk: Some(Flow::default()),
             }),
             coalition: None,
         }
@@ -718,6 +734,7 @@ mod tests {
         let t = Ticks {
             busy: busy_ms,
             total: elapsed_ms,
+            interrupts: 0,
         };
         Sample {
             at,
@@ -752,7 +769,7 @@ mod tests {
 
     #[test]
     fn cpu_is_measured_over_real_time_not_the_nominal_interval() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         m.sample(sample(t0, 0, 0, vec![raw(1, "a", Some(500))]), 0);
         // The machine was slow and the sample came late: 200 ms of work in 400 ms.
         let late = t0 + Duration::from_millis(400);
@@ -762,7 +779,8 @@ mod tests {
 
     #[test]
     fn the_first_sample_claims_nothing() {
-        let v = Model::new().sample(sample(Instant::now(), 0, 0, vec![raw(1, "a", Some(9))]), 0);
+        let v =
+            Model::new(true).sample(sample(Instant::now(), 0, 0, vec![raw(1, "a", Some(9))]), 0);
         assert_eq!(cpu(&v, 1), None);
     }
 
@@ -776,7 +794,7 @@ mod tests {
 
     #[test]
     fn refused_processes_are_unknown_without_another_source() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         for i in 0..9 {
             let s = sample(
                 t0 + TICK * i,
@@ -801,7 +819,7 @@ mod tests {
 
     #[test]
     fn a_coalition_speaks_for_its_only_member_and_is_split_between_several() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         let step = |m: &mut Model, i: u64| {
             let mut procs = vec![
                 raw(0, "kernel", None),
@@ -840,7 +858,7 @@ mod tests {
     /// A build is hundreds of compilers that each live for a moment.
     #[test]
     fn work_done_by_processes_that_came_and_went_is_counted() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         let mut last = View::default();
         for i in 0..20u32 {
             // A fresh pid every sample, each burning the full 250 ms.
@@ -854,7 +872,7 @@ mod tests {
 
     #[test]
     fn a_reused_pid_is_a_different_process() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         m.sample(sample(t0, 0, 0, vec![raw(5, "old", Some(90_000))]), 0);
         m.sample(
             sample(t0 + TICK, 250, 0, vec![raw(5, "old", Some(90_000))]),
@@ -869,7 +887,7 @@ mod tests {
 
     #[test]
     fn cpu_time_without_an_owner_is_shown_and_not_blamed_on_the_kernel() {
-        let (mut m, t0) = (Model::new(), Instant::now());
+        let (mut m, t0) = (Model::new(true), Instant::now());
         let mut v = View::default();
         for i in 0..13u64 {
             // Two cores 50% busy = 1.0 cores: 0.4 process 1, 0.1 process 7,
@@ -918,7 +936,7 @@ mod tests {
                 .map(|r| r.text)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(read(&v), ["CPU mostly idle", "memory fine"]);
+        assert_eq!(read(&v), ["CPU nearly idle", "memory fine"]);
         v.memory.pressure = Pressure::Critical;
         assert_eq!(read(&v)[0], "memory exhausted, Chrome holds 8.0 GB");
         v.memory.pressure = Pressure::Normal;
