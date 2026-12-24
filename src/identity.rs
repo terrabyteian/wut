@@ -34,6 +34,10 @@ pub struct Raw<'a> {
     pub home: &'a str,
 }
 
+/// Arguments can take megabytes. Nobody reads this many bytes of them, and they
+/// would be copied for every frame.
+const DETAIL: usize = 4096;
+
 /// Returns `(group, name, detail)`.
 pub fn describe(raw: &Raw) -> (String, String, String) {
     let exe = basename(raw.path);
@@ -45,7 +49,7 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
         .filter(|p| !looks_like_version(p))
         .unwrap_or(&name);
     let script = if is_interpreter(program) {
-        script(raw.args)
+        script(program, raw.args)
     } else {
         None
     };
@@ -61,16 +65,18 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
             .map_or_else(|| program.to_string(), str::to_string),
     };
 
-    let detail = if raw.args.len() > 1 {
-        // Arguments can contain newlines and escapes; never let them reach the terminal.
-        raw.args[1..]
-            .join(" ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        String::new()
-    };
+    let mut detail = String::new();
+    // Newlines count as spaces.
+    for word in raw.args.iter().skip(1).flat_map(|a| a.split_whitespace()) {
+        if detail.len() + word.len() > DETAIL {
+            detail.push('…');
+            break;
+        }
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(word);
+    }
     (
         clean(&group),
         clean(&name),
@@ -78,16 +84,31 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
     )
 }
 
+/// Anybody can name a process or a file, so no name reaches the terminal without
+/// this. Besides escape sequences it takes out what reverses the text around it.
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    let turns = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    s.chars()
+        .filter(|&c| !c.is_control() && !turns(c))
+        .collect()
 }
 
 fn shorten_home(s: &str, home: &str) -> String {
-    if home.len() > 1 {
-        s.replace(home, "~")
-    } else {
-        s.to_string()
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return s.to_string();
     }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        // `/home/al` is not where `/home/alice` lives.
+        let whole = !after.starts_with(|c: char| c.is_alphanumeric() || "-_.".contains(c));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "~" } else { home });
+        rest = after;
+    }
+    out + rest
 }
 
 pub fn basename(path: &str) -> &str {
@@ -104,7 +125,6 @@ fn looks_like_version(s: &str) -> bool {
 fn own_name(comm: &str, exe: &str, argv0: &str) -> String {
     // Versioned installs (".../claude/versions/2.1.3") name the file after the
     // version; what the user typed is the useful name.
-
     let best = if !exe.is_empty() && !looks_like_version(exe) && exe.starts_with(comm) {
         exe // the untruncated form of comm
     } else if looks_like_version(comm) && !argv0.is_empty() {
@@ -139,15 +159,60 @@ fn is_interpreter(name: &str) -> bool {
         .contains(&n.as_str())
 }
 
-/// The program an interpreter is running: the first argument that is not a flag.
-fn script(args: &[String]) -> Option<String> {
+/// The program an interpreter is running: the first argument that is neither a flag
+/// nor belongs to one.
+fn script(interpreter: &str, args: &[String]) -> Option<String> {
+    let language = interpreter.to_ascii_lowercase();
+    // Flags that announce inline code, also as one of several (`-lc`), and
+    // flags that are followed by a value.
+    let (code, valued): (&[char], &[&str]) = match language.as_str() {
+        "java" => (
+            &[],
+            &[
+                "-cp",
+                "-classpath",
+                "--class-path",
+                "-p",
+                "--module-path",
+                "--add-modules",
+            ],
+        ),
+        "node" | "bun" | "deno" => (
+            &['e', 'p'],
+            &[
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "-C",
+                "--conditions",
+            ],
+        ),
+        "perl" => (&['e', 'E'], &["-I"]),
+        "ruby" => (&['e'], &["-I", "-r"]),
+        "php" => (&['r'], &["-d", "-c"]),
+        l if l.starts_with("python") => (&['c'], &["-W", "-X"]),
+        _ => (&['c'], &["-o", "+o", "-O", "+O"]), // shells
+    };
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "-m" => return rest.next().cloned(),
-            // Inline code has no name worth showing.
-            "-c" | "-e" | "-p" | "-lc" | "-ic" | "-cl" => return None,
             "-jar" => continue,
+            "run" if ["bun", "deno"].contains(&&*language) => continue,
+            a if valued.contains(&a) => {
+                rest.next();
+            }
+            // Inline code has no name worth showing.
+            "--eval" | "--print" => return None,
+            a if !a.starts_with("--")
+                && a.strip_prefix('-').is_some_and(|f| {
+                    (f.ends_with(code) || f.starts_with(code))
+                        && f.chars().all(|c| c.is_ascii_alphabetic())
+                }) =>
+            {
+                return None
+            }
             a if a.starts_with('-') || a.is_empty() => continue,
             a => {
                 let file = basename(a);
@@ -255,6 +320,55 @@ mod tests {
             home: "/Users/me",
         };
         assert_eq!(describe(&raw).2, "a [31mb ~/f");
+        assert_eq!(clean("a\u{202e}gpj.exe\u{9b}2J"), "agpj.exe2J");
+        for (text, want) in [
+            ("/Users/me", "~"),
+            ("-I/Users/me/x:/Users/me", "-I~/x:~"),
+            ("/Users/mercy/x /Users/me-2", "/Users/mercy/x /Users/me-2"),
+        ] {
+            assert_eq!(shorten_home(text, "/Users/me"), want);
+        }
+        assert_eq!(shorten_home("/a", "/"), "/a");
+    }
+
+    #[test]
+    fn endless_arguments_are_cut() {
+        let args = vec!["x".to_string(), "y ".repeat(1 << 20)];
+        let raw = Raw {
+            comm: "x",
+            path: "",
+            args: &args,
+            responsible: None,
+            program: None,
+            home: "",
+        };
+        let detail = describe(&raw).2;
+        assert!(detail.len() < DETAIL + 8 && detail.ends_with("y…"));
+    }
+
+    #[test]
+    fn values_and_inline_code_are_not_taken_for_the_script() {
+        for (command, want) in [
+            (
+                "java -Xmx1g -cp lib/a.jar:lib/b.jar com.shop.Main",
+                "java com.shop.Main",
+            ),
+            ("java -jar /srv/app.jar", "java app.jar"),
+            ("python3 -W ignore /x/train.py", "python3 train.py"),
+            ("python3 -O /x/train.py", "python3 train.py"),
+            ("node -r dotenv/config /srv/api.js", "node api.js"),
+            ("bash -o pipefail /x/deploy.sh", "bash deploy.sh"),
+            ("bash -euc make/all", "bash"),
+            ("sh -cl make/all", "sh"),
+            ("deno run -A /x/server.ts", "deno server.ts"),
+            ("perl -ne print/x/", "perl"),
+            ("php -d memory_limit=-1 artisan", "php artisan"),
+            ("ruby -Ilib /x/server.rb", "ruby server.rb"),
+            ("node --eval x/y", "node"),
+        ] {
+            let args: Vec<&str> = command.split(' ').collect();
+            assert_eq!(who(args[0], "", &args, None).0, want, "{command}");
+        }
     }
 
     #[test]

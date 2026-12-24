@@ -1,6 +1,7 @@
 //! wut: what is my machine doing, and who is responsible?
 
 mod app;
+mod args;
 mod fast;
 mod format;
 mod heat;
@@ -16,32 +17,16 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use clap::Parser;
 use crossterm::event::{Event, KeyEventKind};
 
 use app::{Action, App, Pane};
+use args::Request;
 use model::{Model, View};
 use screen::Screen;
-use sys::{Collector, Sample, Sensors, Thermometer, TopReading};
-
-/// What is my machine doing, and who is responsible?
-#[derive(Parser)]
-#[command(version)]
-struct Cli {
-    /// Milliseconds between refreshes
-    #[arg(short, long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(50..=10_000))]
-    interval: u64,
-    /// Measure for three seconds, print one plain-text report and exit
-    #[arg(long)]
-    once: bool,
-    /// Start with temperatures, fans and power (`t` switches)
-    #[arg(short, long)]
-    temperatures: bool,
-}
+use sys::{Collector, Sample, Sensors, Thermometer};
 
 enum Msg {
     Sample(Box<Sample>, u64),
-    Top(TopReading),
     Sensors(Sensors),
     Input(Event),
     Failed(String),
@@ -54,25 +39,38 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let args = std::env::args_os().skip(1);
+    let mut cli = match args::parse(args.map(|a| a.to_string_lossy().into_owned())) {
+        Ok(Request::Run(args)) => args,
+        Ok(Request::Help) => {
+            let _ = write!(stdout(), "{}", args::HELP);
+            return Ok(());
+        }
+        Ok(Request::Version) => {
+            let _ = writeln!(stdout(), "wut {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Err(why) => {
+            eprintln!("error: {why}\n\nFor more information, try '--help'.");
+            std::process::exit(2);
+        }
+    };
     if !cli.once && !stdout().is_terminal() {
         bail!("wut needs a terminal; use --once for plain output");
+    }
+    if cli.once {
+        // Rates take two samples, and there are three seconds.
+        cli.interval = cli.interval.min(1000);
     }
     let (tx, rx) = mpsc::channel();
     let collector = Collector::new()?;
     let host = collector.host();
     let model = Model::new(host.sees_everything);
-    // Even as root: only `top` can tell the kernel and launchd apart.
-    let top = tx.clone();
-    let every = if cli.once { 2 } else { 10 };
-    sys::helper::watch_top(every, move |r| top.send(Msg::Top(r)).is_ok());
     let pace = collect(collector, cli.interval, tx.clone());
     let seen = feel(tx.clone(), cli.temperatures || cli.once);
 
     if cli.once {
-        let result = once(&rx, model);
-        sys::helper::stop();
-        return result;
+        return once(&rx, model);
     }
     for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         // SAFETY: the handler only stores to an atomic.
@@ -98,7 +96,6 @@ fn main() -> Result<()> {
     }
     let result = run(&mut screen, app, model, &rx, &pace, &seen);
     ratatui::restore();
-    sys::helper::stop();
     result
 }
 
@@ -108,6 +105,8 @@ fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Send
     let (pace, paces) = mpsc::channel();
     std::thread::spawn(move || {
         let mut next = Instant::now();
+        // There are no rates before the second sample, so that one comes soon.
+        let mut wait = interval.min(250);
         loop {
             let msg = match collector.sample() {
                 Ok(s) => Msg::Sample(Box::new(s), sys::own_cpu_ns()),
@@ -116,12 +115,13 @@ fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Send
             if tx.send(msg).is_err() {
                 return;
             }
-            next += Duration::from_millis(interval);
+            next += Duration::from_millis(wait);
+            wait = interval;
             // After a stall (or sleep), carry on from now instead of catching up.
             next = next.max(Instant::now());
             match paces.recv_timeout(next - Instant::now().min(next)) {
                 Ok(ms) => {
-                    interval = ms;
+                    (interval, wait) = (ms, ms);
                     next = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -178,7 +178,6 @@ fn run(
                     app.update(model.sample(*s, own), at);
                     redraw = true;
                 }
-                Msg::Top(r) => model.top(r),
                 Msg::Sensors(s) => model.sensors(s), // drawn with the next sample
                 Msg::Failed(e) => bail!(e),
                 Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => {
@@ -239,7 +238,6 @@ fn once(rx: &mpsc::Receiver<Msg>, mut model: Model) -> Result<()> {
     while Instant::now() < end {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Msg::Sample(s, own)) => view = model.sample(*s, own),
-            Ok(Msg::Top(r)) => model.top(r),
             Ok(Msg::Sensors(s)) => model.sensors(s),
             Ok(Msg::Failed(e)) => bail!(e),
             _ => {}
@@ -328,4 +326,116 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{Proc, Remark, Tone};
+    use std::sync::Arc;
+
+    fn text(v: &View) -> String {
+        let mut out = Vec::new();
+        report(v, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_report_leaves_out_what_is_unknown() {
+        let mut unknown = app::tests::proc(7, "secret", 0.0, 0);
+        (unknown.cpu, unknown.memory, unknown.disk) = (None, None, None);
+        let busy: Proc = app::tests::proc(8, "busy", 1.5, 100);
+        let mut v = View::of(vec![unknown, busy]);
+        v.cores = vec![0.75; 2];
+        let calm = |text: &str| Remark {
+            tone: Tone::Calm,
+            text: text.into(),
+        };
+        v.verdict = vec![calm("one"), calm("two")];
+        let t = text(&v);
+        assert!(t.starts_with("one · two\n\ncpu      75.0% (1.5 of 2 cores)\n"));
+        for absent in ["gpu", "disk ", "network", "heat", "fan", "power"] {
+            assert!(!t.contains(absent), "{absent} in\n{t}");
+        }
+        let rows: Vec<Vec<&str>> = t
+            .lines()
+            .rev()
+            .take(2)
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[1], ["150.0%", "100", "MB", "0", "B/s", "1", "busy"]);
+        assert_eq!(rows[0], ["-", "-", "-", "1", "secret"]);
+    }
+
+    #[test]
+    fn the_report_has_everything_that_is_known() {
+        let mut part = heat::tests::part(sys::Kind::Cpu, "CPU", Some(95.0), &[("a", 61.0)]);
+        part.watts = Some(88.0);
+        let fan = |name: &str, rpm, speed| sys::Fan {
+            name: name.into(),
+            rpm,
+            speed,
+        };
+        let sensors = Sensors {
+            parts: vec![part],
+            fans: vec![
+                fan("rear", Some(812.0), None),
+                fan("card", None, Some(0.45)),
+                fan("odd", None, None),
+            ],
+            watts: Some(120.0),
+            missing: None,
+        };
+        let v = View {
+            gpu: Some(sys::Gpu {
+                busy: 0.4,
+                ..sys::Gpu::default()
+            }),
+            disk: Some((12e6, 340.0)),
+            net: Some((0.0, 5e3)),
+            heat: Arc::new(heat::Memory::default().take(sensors, Instant::now())),
+            ..View::default()
+        };
+        let t = text(&v);
+        for line in [
+            "gpu      40.0%",
+            "disk     read 12 MB/s, write 340 B/s",
+            "network  down 0 B/s, up 5.0 KB/s",
+            "heat     CPU: 61 C, limit 95 C, 88 W",
+            "fan      rear: 812 rpm",
+            "fan      card: 45%",
+            "fan      odd: -",
+            "power    120.0 W",
+        ] {
+            assert!(t.lines().any(|l| l == line), "no {line:?} in\n{t}");
+        }
+    }
+
+    #[test]
+    fn stopping_says_what_came_of_it() {
+        let start = || {
+            let child = std::process::Command::new("/bin/sleep").arg("60").spawn();
+            let child = child.unwrap();
+            let pid = child.id() as i32;
+            let start_us = sys::started(pid).unwrap();
+            (child, sys::ProcKey { pid, start_us })
+        };
+        let gone = sys::ProcKey {
+            pid: std::process::id() as i32,
+            start_us: 1,
+        };
+        let ((mut a, one), (mut b, two)) = (start(), start());
+        assert_eq!(stop("x", &[one], false), "x: asked to quit");
+        assert_eq!(
+            stop("x", &[two, gone], true),
+            "x: 1 of 2 failed: already gone"
+        );
+        assert_eq!(stop("x", &[gone], true), "x: already gone");
+        a.wait().unwrap();
+        b.wait().unwrap();
+        let ((mut a, one), (mut b, two)) = (start(), start());
+        assert_eq!(stop("x", &[one, two], true), "x: 2 processes killed");
+        a.wait().unwrap();
+        b.wait().unwrap();
+    }
 }

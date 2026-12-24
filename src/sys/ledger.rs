@@ -1,0 +1,130 @@
+//! Memory and CPU time of processes that libproc will not discuss.
+//!
+//! Without root, `proc_pid_rusage` refuses every process owned by someone else.
+//! The kernel also keeps a *ledger* per process, an account of what it uses, and
+//! lets anybody read those. Its `phys_footprint` is the very number that
+//! `proc_pid_rusage`, Activity Monitor and `top` report.
+//!
+//! The call is exported by libSystem but not in the public SDK, so it is looked
+//! up at run time. Entries move between versions of macOS and are found by name.
+
+use std::ffi::{c_int, c_void};
+
+type LedgerFn = unsafe extern "C" fn(c_int, *mut c_void, *mut c_void, *mut c_void) -> c_int;
+
+const ENTRY_INFO: c_int = 1;
+const TEMPLATE_INFO: c_int = 2;
+/// There were 70 kinds of entries when this was written.
+const KINDS: usize = 256;
+/// The two we want are among the first of them.
+const READ: usize = 32;
+
+/// `struct ledger_template_info`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Kind {
+    name: [u8; 32],
+    group: [u8; 32],
+    units: [u8; 32],
+}
+
+/// `struct ledger_entry_info`
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    balance: i64,
+    credit: i64,
+    debit: i64,
+    limit: u64,
+    refill_period: u64,
+    last_refill: u64,
+}
+
+pub struct Ledgers {
+    read: LedgerFn,
+    memory: usize,
+    cpu: usize,
+}
+
+impl Ledgers {
+    /// `None` if this macOS does not have them, or not the entries we need.
+    pub fn open() -> Option<Self> {
+        let none = std::ptr::null_mut();
+        let mut kinds = vec![
+            Kind {
+                name: [0; 32],
+                group: [0; 32],
+                units: [0; 32],
+            };
+            KINDS
+        ];
+        let mut count = KINDS as c_int;
+        // SAFETY: the symbol, when present, has this signature, and `count` says
+        // how many records there is room for.
+        let (read, rc) = unsafe {
+            let f = libc::dlsym(libc::RTLD_DEFAULT, c"ledger".as_ptr());
+            if f.is_null() {
+                return None;
+            }
+            let read = std::mem::transmute::<*mut c_void, LedgerFn>(f);
+            let room = (&raw mut count).cast();
+            (
+                read,
+                read(TEMPLATE_INFO, kinds.as_mut_ptr().cast(), room, none),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        kinds.truncate(count.max(0) as usize);
+        let find = |name: &[u8]| {
+            let is = |k: &Kind| k.name.starts_with(name) && k.name.get(name.len()) == Some(&0);
+            kinds.iter().position(is).filter(|i| *i < READ)
+        };
+        Some(Ledgers {
+            read,
+            memory: find(b"phys_footprint")?,
+            cpu: find(b"cpu_time")?,
+        })
+    }
+
+    /// CPU time in Mach units, and physical footprint in bytes.
+    pub fn of(&self, pid: i32) -> Option<(u64, u64)> {
+        let mut entries = [Entry::default(); READ];
+        let mut count = READ as c_int;
+        // SAFETY: the pid is passed by value in place of the first pointer, and
+        // `count` says how many records there is room for.
+        let rc = unsafe {
+            (self.read)(
+                ENTRY_INFO,
+                pid as usize as *mut c_void,
+                entries.as_mut_ptr().cast(),
+                (&raw mut count).cast(),
+            )
+        };
+        if rc != 0 || count as usize <= self.memory.max(self.cpu) {
+            return None;
+        }
+        let cpu = entries[self.cpu].credit;
+        Some((
+            cpu.try_into().ok()?,
+            entries[self.memory].balance.max(0) as u64,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_can_be_read_and_nobody_is_not_zero() {
+        let ledgers = Ledgers::open().expect("this macOS has ledgers");
+        // The kernel and launchd, which libproc keeps from everybody but root.
+        for pid in [0, 1] {
+            let (cpu, memory) = ledgers.of(pid).unwrap();
+            assert!(cpu > 0 && memory > 1 << 20, "{pid}: {cpu}, {memory}");
+        }
+        assert!(ledgers.of(i32::MAX).is_none());
+    }
+}

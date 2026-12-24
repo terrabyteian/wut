@@ -242,7 +242,6 @@ fn title(app: &App, width: usize) -> Line<'static> {
     let up = SystemTime::now()
         .duration_since(app.host.boot)
         .unwrap_or_default();
-    let rate = 1000.0 / app.interval_ms as f64;
     let mut right = Vec::new();
     if app.paused {
         right.push(Span::from(" PAUSED ").reversed().yellow().bold());
@@ -259,10 +258,16 @@ fn title(app: &App, width: usize) -> Line<'static> {
                 dim(),
             ));
         }
-        right.push(Span::styled(format!("{rate}×/s"), dim()));
+        right.push(Span::styled(pace(app.interval_ms), dim()));
     }
     push_right(&mut spans, right, width);
     Line::from(spans)
+}
+
+/// Refreshes per second, without the endless digits of a third.
+fn pace(interval_ms: u64) -> String {
+    let rate = 1000.0 / interval_ms.max(1) as f64;
+    format!("{}×/s", (rate * 10.0).round() / 10.0)
 }
 
 fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
@@ -390,17 +395,21 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
         )]);
     }
 
-    let flow = |(a, x): (&str, f64), (b, y): (&str, f64)| {
+    let flow = |names: [&str; 2], rates: Option<(f64, f64)>| {
         let half = gauge / 2;
-        let one = |name: &str, n: f64| {
-            let style = if n < 1000.0 { dim() } else { Style::new() };
-            Span::styled(fit(&format!("{name} {:>6}/s", decimal(n)), half), style)
+        let one = |name: &str, n: Option<f64>| {
+            let style = match n {
+                Some(n) if n >= 1000.0 => Style::new(),
+                _ => dim(),
+            };
+            let n = n.map_or("–".into(), |n| format!("{:>6}/s", decimal(n)));
+            Span::styled(fit(&format!("{name} {n}"), half), style)
         };
-        vec![one(a, x), one(b, y)]
+        let [a, b] = names;
+        vec![one(a, rates.map(|r| r.0)), one(b, rates.map(|r| r.1))]
     };
     // A floor on the scale keeps background chatter from looking like a storm.
     let peak = |values: &VecDeque<f64>| values.iter().copied().fold(1e6, f64::max);
-    let (disk, net) = (v.disk.unwrap_or_default(), v.net.unwrap_or_default());
     let mut disk_detail = Vec::new();
     if let Some((free, total)) = v.space {
         let text = format!("{} free of {}", decimal(free as f64), decimal(total as f64));
@@ -429,13 +438,13 @@ fn meters(app: &App, width: usize) -> Vec<Line<'static>> {
         ),
         line(
             "Disk",
-            flow(("read", disk.0), ("write", disk.1)),
+            flow(["read", "write"], v.disk),
             disk_detail,
             past(&v.history.disk, peak(&v.history.disk), |_| FLOW),
         ),
         line(
             "Network",
-            flow(("down", net.0), ("up", net.1)),
+            flow(["down", "up"], v.net),
             vec![vec![Span::styled(
                 format!(
                     "peak {}/s",
@@ -1091,6 +1100,48 @@ pub mod tests {
         let s = screen(&mut a, 100, 24);
         let row = s.iter().find(|l| l.contains("secret")).unwrap();
         assert_eq!(row.matches('–').count(), 3, "{row}");
+        for label in ["Disk ", "Network"] {
+            let row = s.iter().find(|l| l.contains(label)).unwrap();
+            assert_eq!(row.matches('–').count(), 2, "{row}");
+        }
+    }
+
+    #[test]
+    fn the_pace_is_a_short_number() {
+        let all = [50, 100, 250, 300, 1500, 10_000].map(pace);
+        assert_eq!(
+            all,
+            ["20×/s", "10×/s", "4×/s", "3.3×/s", "0.7×/s", "0.1×/s"]
+        );
+    }
+
+    /// Anybody can name their files. What is in a cell is what the terminal gets.
+    #[test]
+    fn no_name_can_talk_to_the_terminal() {
+        let evil = "/tmp/\x1b]0;owned\x07/\u{9b}2J/evil";
+        let args = [evil.to_string(), evil.to_string()];
+        let (group, name, detail) = crate::identity::describe(&crate::identity::Raw {
+            comm: "\x1b[2J",
+            path: evil,
+            args: &args,
+            responsible: None,
+            program: None,
+            home: "",
+        });
+        let mut p = proc(5, "x", 0.5, 1);
+        p.identity = std::sync::Arc::new(crate::identity::Identity {
+            group: group.into(),
+            name: name.into(),
+            detail: detail.into(),
+            path: crate::identity::clean(evil),
+            ..Default::default()
+        });
+        let mut a = App::new(host(), 250);
+        a.update(View::of(vec![p]), Instant::now());
+        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let s = screen(&mut a, 200, 24).concat();
+        assert!(s.contains("owned"), "{s}");
+        assert!(!s.contains(|c: char| c.is_control()), "{s:?}");
     }
 
     #[test]
