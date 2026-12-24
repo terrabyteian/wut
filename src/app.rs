@@ -1,0 +1,709 @@
+//! What the user is looking at: ranking, selection, filter, dialogs.
+//! Knows nothing about the terminal beyond key codes.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::fast::{Map, Set};
+use crate::model::{group, Group, Proc, View};
+
+use crate::sys::{Host, ProcKey};
+
+/// Values move with every sample, rows only this often: a table that
+/// reshuffles four times a second cannot be read.
+const RERANK_EVERY: Duration = Duration::from_secs(1);
+/// Between rankings, being out of order by this much (in cores, and as a
+/// ratio) re-ranks at once: a sorted column has to look sorted.
+const GLARING: (f64, f64) = (0.05, 1.3);
+/// Rows hold still this long after a key press, so the row you are reaching
+/// for is the row you get.
+const HOLD_AFTER_KEY: Duration = Duration::from_secs(4);
+const NOTICE_FOR: Duration = Duration::from_secs(5);
+/// Below 1% of a core a process is idle, and ranking idle ones by CPU would
+/// only be ranking noise. They are ordered by memory instead.
+pub const IDLE: f64 = 0.01;
+
+pub const INTERVALS_MS: [u64; 6] = [100, 200, 250, 500, 1000, 2000];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    Cpu,
+    Memory,
+    Disk,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RowKey {
+    Group(Arc<str>),
+    Proc(ProcKey),
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub key: RowKey,
+    pub name: Arc<str>,
+    /// Live processes in this row.
+    pub count: usize,
+    /// Shown underneath its opened group.
+    pub child: bool,
+    pub open: bool,
+    pub cpu: Option<f64>,
+    pub estimated: bool,
+    pub memory: Option<u64>,
+    pub disk: Option<f64>,
+    /// Only when the row is a single process.
+    pub pid: Option<i32>,
+    pub user: Arc<str>,
+    pub detail: Detail,
+}
+
+/// Turned into text only for the rows on screen.
+#[derive(Clone)]
+pub enum Detail {
+    Text(Arc<str>),
+    /// Which of a group's processes is doing most of the work.
+    Mostly(i32, Arc<str>),
+    Fixed(&'static str),
+}
+
+impl std::fmt::Display for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Detail::Text(s) => f.write_str(s),
+            Detail::Mostly(pid, what) => write!(f, "mostly {pid} {what}"),
+            Detail::Fixed(s) => f.write_str(s),
+        }
+    }
+}
+
+pub struct Confirm {
+    pub name: Arc<str>,
+    pub targets: Vec<ProcKey>,
+}
+
+/// What the event loop has to do after a key.
+#[derive(PartialEq, Debug)]
+pub enum Action {
+    None,
+    Quit,
+    Suspend,
+    /// Sample every this many milliseconds.
+    Interval(u64),
+    Signal {
+        name: Arc<str>,
+        targets: Vec<ProcKey>,
+        force: bool,
+    },
+}
+
+pub struct App {
+    pub host: Host,
+    pub view: View,
+    pub rows: Vec<Row>,
+    pub sort: Sort,
+    /// One row per process instead of one per app.
+    pub flat: bool,
+    pub filter: String,
+    pub typing: bool,
+    pub selected: Option<RowKey>,
+    pub scroll: usize,
+    /// Rows that fit, written back by the last draw.
+    pub page: usize,
+    pub paused: bool,
+    pub help: bool,
+    pub confirm: Option<Confirm>,
+    pub interval_ms: u64,
+    notice: Option<(String, Instant)>,
+    open: Set<Arc<str>>,
+    rank: Map<RowKey, usize>,
+    ranked_at: Option<Instant>,
+    key_at: Option<Instant>,
+}
+
+impl App {
+    pub fn new(host: Host, interval_ms: u64) -> Self {
+        App {
+            host,
+            view: View::default(),
+            rows: Vec::new(),
+            sort: Sort::Cpu,
+            flat: false,
+            filter: String::new(),
+            typing: false,
+            selected: None,
+            scroll: 0,
+            page: 1,
+            paused: false,
+            help: false,
+            confirm: None,
+            interval_ms,
+            notice: None,
+            open: Set::default(),
+            rank: Map::default(),
+            ranked_at: None,
+            key_at: None,
+        }
+    }
+
+    pub fn update(&mut self, view: View, now: Instant) {
+        if self.paused {
+            return;
+        }
+        self.view = view;
+        let held = self.selected.is_some()
+            && self
+                .key_at
+                .is_some_and(|t| now.saturating_duration_since(t) < HOLD_AFTER_KEY);
+        let due = self.ranked_at.is_none_or(|t| {
+            now.saturating_duration_since(t) + Duration::from_millis(5) >= RERANK_EVERY
+        });
+        let free = !held && self.confirm.is_none();
+        self.rebuild(due && free, free, now);
+    }
+
+    pub fn notice(&self, now: Instant) -> Option<&str> {
+        self.notice
+            .as_ref()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < NOTICE_FOR)
+            .map(|(s, _)| s.as_str())
+    }
+
+    pub fn say(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        let key = self.selected.as_ref()?;
+        self.rows.iter().position(|r| r.key == *key)
+    }
+
+    fn matches(&self, p: &Proc) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let needle = self.filter.to_lowercase();
+        let id = &p.identity;
+        [&id.group, &id.name, &id.detail, &id.user]
+            .iter()
+            .any(|s| s.to_lowercase().contains(&needle))
+            || p.key.pid.to_string() == needle
+    }
+
+    // ── Rows ──
+
+    /// `may_rerank` allows changing the order between regular rankings, when
+    /// the held one has become plainly wrong.
+    fn rebuild(&mut self, mut rerank: bool, may_rerank: bool, now: Instant) {
+        let shown = self.view.procs.iter().filter(|p| self.matches(p));
+        let mut rows = Vec::new();
+        if self.flat {
+            rows.extend(shown.filter(|p| !p.exited).map(|p| proc_row(p, false)));
+            self.arrange_top(&mut rows, &mut rerank, may_rerank);
+        } else {
+            let groups = group(shown);
+            let mut tops: Vec<Row> = groups
+                .iter()
+                .map(|g| group_row(g, self.open.contains(g.name)))
+                .collect();
+            self.arrange_top(&mut tops, &mut rerank, may_rerank);
+            rows.reserve(tops.len());
+            for top in tops {
+                let members = top
+                    .open
+                    .then(|| groups.iter().find(|g| *g.name == top.name));
+                rows.push(top);
+                if let Some(g) = members.flatten() {
+                    let alive = g.members.iter().filter(|p| !p.exited);
+                    let mut children: Vec<Row> = alive.map(|p| proc_row(p, true)).collect();
+                    self.arrange(&mut children, rerank);
+                    rows.extend(children);
+                }
+            }
+        }
+        if rerank {
+            self.rank.clear();
+            self.rank
+                .extend(rows.iter().enumerate().map(|(i, r)| (r.key.clone(), i)));
+            self.ranked_at = Some(now);
+        }
+        self.rows = rows;
+        self.keep_selection_visible();
+    }
+
+    fn arrange_top(&self, rows: &mut [Row], rerank: &mut bool, may_rerank: bool) {
+        self.arrange(rows, *rerank);
+        if !*rerank && may_rerank && self.glaringly_out_of_order(rows) {
+            *rerank = true;
+            self.arrange(rows, true);
+        }
+    }
+
+    fn glaringly_out_of_order(&self, rows: &[Row]) -> bool {
+        let mut above = f64::INFINITY;
+        self.sort == Sort::Cpu
+            && rows.iter().any(|r| {
+                let cpu = r.cpu.unwrap_or(0.0);
+                let wrong = cpu > above + GLARING.0 && cpu > above * GLARING.1;
+                above = above.min(cpu);
+                wrong
+            })
+    }
+
+    fn arrange(&self, rows: &mut [Row], rerank: bool) {
+        rows.sort_unstable_by(|a, b| self.compare(a, b));
+        if !rerank {
+            // Stable, so newcomers stay sorted among themselves at the end.
+            let place = |r: &Row| self.rank.get(&r.key).copied().unwrap_or(usize::MAX);
+            rows.sort_by_cached_key(place);
+        }
+    }
+
+    fn compare(&self, a: &Row, b: &Row) -> Ordering {
+        let busy = |r: &Row| r.cpu.filter(|c| *c >= IDLE).unwrap_or(0.0);
+        let by_cpu = || busy(b).total_cmp(&busy(a));
+        let by_memory = || b.memory.cmp(&a.memory);
+        let first = match self.sort {
+            Sort::Cpu => by_cpu(),
+            Sort::Memory => by_memory(),
+            Sort::Disk => b
+                .disk
+                .unwrap_or(0.0)
+                .total_cmp(&a.disk.unwrap_or(0.0))
+                .then_with(by_cpu),
+        };
+        first
+            .then_with(by_memory)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.pid.cmp(&b.pid))
+    }
+
+    fn refresh(&mut self) {
+        self.rebuild(true, true, Instant::now());
+    }
+
+    // ── Selection ──
+
+    fn keep_selection_visible(&mut self) {
+        let last_page = self.rows.len().saturating_sub(self.page);
+        if let Some(i) = self.selected_index() {
+            self.scroll = self.scroll.clamp((i + 1).saturating_sub(self.page), i);
+        }
+        self.scroll = self.scroll.min(last_page);
+    }
+
+    /// Called by the draw pass once it knows how many rows fit.
+    pub fn set_page(&mut self, page: usize) {
+        self.page = page.max(1);
+        self.keep_selection_visible();
+    }
+
+    fn select(&mut self, i: usize) {
+        if let Some(row) = self.rows.get(i.min(self.rows.len().saturating_sub(1))) {
+            self.selected = Some(row.key.clone());
+            self.keep_selection_visible();
+        }
+    }
+
+    fn step(&mut self, by: isize) {
+        let next = match self.selected_index() {
+            Some(i) => i.saturating_add_signed(by),
+            None => self.scroll,
+        };
+        self.select(next);
+    }
+
+    fn selected_row(&self) -> Option<&Row> {
+        self.selected_index().and_then(|i| self.rows.get(i))
+    }
+
+    /// The process behind the selection, or a group's busiest.
+    pub fn selected_proc(&self) -> Option<&Proc> {
+        match self.selected.as_ref()? {
+            RowKey::Proc(k) => self.view.procs.iter().find(|p| p.key == *k),
+            RowKey::Group(name) => self
+                .view
+                .procs
+                .iter()
+                // The same processes the row sums up, or the two would disagree.
+                .filter(|p| !p.exited && p.identity.group == *name && self.matches(p))
+                .max_by(|a, b| a.cpu.unwrap_or(0.0).total_cmp(&b.cpu.unwrap_or(0.0))),
+        }
+    }
+
+    fn set_open(&mut self, open: Option<bool>) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let (name, was_open) = match &row.key {
+            RowKey::Group(name) if row.count > 1 || row.open => (name.clone(), row.open),
+            // Closing from inside a group closes it and lands on its header.
+            RowKey::Proc(_) if row.child && open != Some(true) => match self.selected_proc() {
+                Some(p) => (p.identity.group.clone(), true),
+                None => return,
+            },
+            _ => return,
+        };
+        if open.unwrap_or(!was_open) {
+            self.open.insert(name);
+        } else {
+            self.open.remove(&name);
+            self.selected = Some(RowKey::Group(name));
+        }
+        self.refresh();
+    }
+
+    fn ask_to_stop(&mut self) {
+        let Some(row) = self.selected_row() else {
+            self.say("select something first with ↑ ↓".into());
+            return;
+        };
+        let me = std::process::id() as i32;
+        let targets: Vec<ProcKey> = self
+            .view
+            .procs
+            .iter()
+            .filter(|p| !p.exited && p.key.pid > 1 && p.key.pid != me)
+            // A filtered group row stands for the processes that match.
+            .filter(|p| match &row.key {
+                RowKey::Proc(k) => p.key == *k,
+                RowKey::Group(name) => p.identity.group == *name && self.matches(p),
+            })
+            .map(|p| p.key)
+            .collect();
+        if targets.is_empty() {
+            self.say(format!("{} cannot be stopped from here", row.name));
+        } else {
+            self.confirm = Some(Confirm {
+                name: row.name.clone(),
+                targets,
+            });
+        }
+    }
+
+    // ── Keys ──
+
+    pub fn key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return Action::Quit,
+            KeyCode::Char('z') if ctrl => return Action::Suspend,
+            _ if ctrl => return Action::None,
+            _ => {}
+        }
+        if let Some(confirm) = self.confirm.take() {
+            let force = match key.code {
+                KeyCode::Char('y') => false,
+                KeyCode::Char('f') => true,
+                _ => return Action::None,
+            };
+            return Action::Signal {
+                name: confirm.name,
+                targets: confirm.targets,
+                force,
+            };
+        }
+        if self.help {
+            self.help = false;
+            return Action::None;
+        }
+        if self.typing {
+            match key.code {
+                KeyCode::Enter => self.typing = false,
+                KeyCode::Esc => {
+                    self.typing = false;
+                    self.filter.clear();
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(c) => self.filter.push(c),
+                _ => return Action::None,
+            }
+            self.refresh();
+            return Action::None;
+        }
+
+        let page = self.page as isize;
+        match key.code {
+            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::PageDown => self.step(page),
+            KeyCode::PageUp => self.step(-page),
+            KeyCode::Home => self.select(0),
+            KeyCode::End => self.select(usize::MAX),
+            KeyCode::Enter => self.set_open(None),
+            KeyCode::Right | KeyCode::Char('l') => self.set_open(Some(true)),
+            KeyCode::Left | KeyCode::Char('h') => self.set_open(Some(false)),
+            KeyCode::Char('c') => self.sort_by(Sort::Cpu),
+            KeyCode::Char('m') => self.sort_by(Sort::Memory),
+            KeyCode::Char('d') => self.sort_by(Sort::Disk),
+            KeyCode::Char('a') => {
+                self.flat = !self.flat;
+                self.selected = None;
+                self.scroll = 0;
+                self.refresh();
+            }
+            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('x') => self.ask_to_stop(),
+            KeyCode::Char(' ') => self.paused = !self.paused,
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('+' | '=') => return self.change_interval(false),
+            KeyCode::Char('-') => return self.change_interval(true),
+            KeyCode::Esc => {
+                // One layer at a time: selection first, then the filter.
+                if self.selected.take().is_none() {
+                    self.filter.clear();
+                }
+                self.scroll = 0;
+                self.refresh();
+            }
+            _ => return Action::None,
+        }
+        self.key_at = Some(Instant::now());
+        Action::None
+    }
+
+    fn sort_by(&mut self, sort: Sort) {
+        self.sort = sort;
+        self.selected = None;
+        self.scroll = 0;
+        self.refresh();
+    }
+
+    fn change_interval(&mut self, slower: bool) -> Action {
+        let next = if slower {
+            INTERVALS_MS.iter().find(|&&ms| ms > self.interval_ms)
+        } else {
+            INTERVALS_MS.iter().rev().find(|&&ms| ms < self.interval_ms)
+        };
+        match next {
+            Some(&ms) => {
+                self.interval_ms = ms;
+                Action::Interval(ms)
+            }
+            None => Action::None,
+        }
+    }
+}
+
+fn proc_row(p: &Proc, child: bool) -> Row {
+    Row {
+        key: RowKey::Proc(p.key),
+        name: p.identity.name.clone(),
+        count: 1,
+        child,
+        open: false,
+        cpu: p.cpu,
+        estimated: p.estimated,
+        memory: p.memory,
+        disk: p.disk,
+        pid: (!p.estimated).then_some(p.key.pid),
+        user: p.identity.user.clone(),
+        detail: detail(p),
+    }
+}
+
+fn detail(p: &Proc) -> Detail {
+    if p.key.pid == 0 {
+        Detail::Fixed("macOS itself")
+    } else {
+        Detail::Text(p.identity.detail.clone())
+    }
+}
+
+fn group_row(g: &Group, open: bool) -> Row {
+    let count = g.alive();
+    let busiest = g.members.iter().find(|p| !p.exited);
+    let single = busiest.filter(|_| count == 1);
+    let detail = match (single, busiest) {
+        (Some(p), _) => detail(p),
+        (None, None) => Detail::Fixed("just exited"),
+        // Which of the forty helpers is it?
+        (None, Some(p)) if p.cpu.unwrap_or(0.0) >= IDLE => {
+            let id = &p.identity;
+            let what = if id.name == *g.name {
+                &id.detail
+            } else {
+                &id.name
+            };
+            Detail::Mostly(p.key.pid, what.clone())
+        }
+        (None, Some(_)) => Detail::Fixed(""),
+    };
+    Row {
+        key: RowKey::Group(g.name.clone()),
+        name: g.name.clone(),
+        count,
+        child: false,
+        open: open && count > 0,
+        cpu: g.cpu,
+        estimated: g.members.iter().any(|p| p.estimated),
+        memory: g.memory,
+        disk: g.disk,
+        pid: single.filter(|p| !p.estimated).map(|p| p.key.pid),
+        user: busiest.map_or_else(Arc::default, |p| p.identity.user.clone()),
+        detail,
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::sys::Cluster;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    pub fn host() -> Host {
+        Host {
+            chip: "Apple M5 Pro".into(),
+            clusters: vec![
+                Cluster {
+                    name: "Super".into(),
+                    cores: (12..18).collect(),
+                },
+                Cluster {
+                    name: "Performance".into(),
+                    cores: (0..12).collect(),
+                },
+            ],
+            boot: SystemTime::now() - Duration::from_secs(1_900_000),
+            is_root: false,
+        }
+    }
+
+    pub fn proc(pid: i32, group: &str, cpu: f64, memory_mb: u64) -> Proc {
+        Proc {
+            key: ProcKey { pid, start_us: 1 },
+            identity: Arc::new(Identity {
+                group: group.into(),
+                name: format!("{group} helper").into(),
+                user: "me".into(),
+                ..Identity::default()
+            }),
+            cpu: Some(cpu),
+            estimated: false,
+            memory: Some(memory_mb << 20),
+            disk: Some(0.0),
+            exited: false,
+        }
+    }
+
+    fn app(procs: Vec<Proc>) -> App {
+        let mut a = App::new(host(), 250);
+        a.page = 10;
+        a.update(
+            View {
+                procs,
+                ..View::default()
+            },
+            Instant::now(),
+        );
+        a
+    }
+
+    fn press(a: &mut App, code: KeyCode) -> Action {
+        a.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn names(a: &App) -> Vec<&str> {
+        a.rows.iter().map(|r| &*r.name).collect()
+    }
+
+    #[test]
+    fn apps_are_summed_and_idle_ones_ranked_by_memory() {
+        let a = app(vec![
+            proc(1, "Idle small", 0.004, 10),
+            proc(2, "Chrome", 0.3, 100),
+            proc(3, "Chrome", 0.4, 100),
+            proc(4, "rustc", 0.5, 50),
+            proc(5, "Idle big", 0.001, 900),
+        ]);
+        assert_eq!(names(&a), ["Chrome", "rustc", "Idle big", "Idle small"]);
+        assert_eq!((a.rows[0].count, a.rows[0].pid), (2, None));
+        assert!((a.rows[0].cpu.unwrap() - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rows_hold_their_place_between_rankings_while_values_move() {
+        let mut a = app(vec![proc(1, "a", 0.9, 1), proc(2, "b", 0.1, 1)]);
+        let t = a.ranked_at.unwrap();
+        let swapped = || View {
+            procs: vec![proc(1, "a", 0.80, 1), proc(2, "b", 0.84, 1)],
+            ..View::default()
+        };
+        a.update(swapped(), t + Duration::from_millis(250));
+        assert_eq!(names(&a), ["a", "b"]);
+        assert_eq!(a.rows[0].cpu, Some(0.80));
+        a.update(swapped(), t + Duration::from_secs(1));
+        assert_eq!(names(&a), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_big_change_reorders_at_once_unless_the_user_is_choosing() {
+        let start = || app(vec![proc(1, "a", 0.9, 1), proc(2, "b", 0.1, 1)]);
+        let flipped = || View {
+            procs: vec![proc(1, "a", 0.1, 1), proc(2, "b", 0.9, 1)],
+            ..View::default()
+        };
+        let mut a = start();
+        let soon = a.ranked_at.unwrap() + Duration::from_millis(250);
+        a.update(flipped(), soon);
+        assert_eq!(names(&a), ["b", "a"]);
+
+        let mut a = start();
+        press(&mut a, KeyCode::Down);
+        a.update(flipped(), soon);
+        assert_eq!(names(&a), ["a", "b"]);
+    }
+
+    #[test]
+    fn stopping_a_group_asks_first_and_targets_only_what_matches() {
+        let mut a = app(vec![
+            proc(10, "x", 0.5, 1),
+            proc(11, "x", 0.4, 1),
+            proc(12, "y", 0.1, 1),
+        ]);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(press(&mut a, KeyCode::Char('x')), Action::None);
+        assert_eq!(a.confirm.as_ref().unwrap().targets.len(), 2);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None); // anything else cancels
+        assert!(a.confirm.is_none());
+
+        a.filter = "11".into();
+        a.refresh();
+        press(&mut a, KeyCode::Char('x'));
+        assert_eq!(a.selected_proc().unwrap().key.pid, 11);
+        press(&mut a, KeyCode::Char('n'));
+        press(&mut a, KeyCode::Char('x'));
+        let Action::Signal { targets, force, .. } = press(&mut a, KeyCode::Char('y')) else {
+            panic!()
+        };
+        assert_eq!((targets[0].pid, targets.len(), force), (11, 1, false));
+    }
+
+    #[test]
+    fn groups_open_and_close_from_inside() {
+        let mut a = app(vec![proc(10, "x", 0.5, 1), proc(11, "x", 0.4, 1)]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.rows.len(), 3);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.selected_row().unwrap().pid, Some(10));
+        press(&mut a, KeyCode::Left);
+        assert_eq!((a.rows.len(), a.selected_index()), (1, Some(0)));
+    }
+
+    #[test]
+    fn the_kernel_cannot_be_targeted() {
+        let mut a = app(vec![proc(0, "kernel_task", 0.5, 1)]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Char('x'));
+        assert!(a.confirm.is_none());
+        assert!(a.notice(Instant::now()).is_some());
+    }
+}

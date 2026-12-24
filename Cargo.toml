@@ -1,0 +1,19 @@
+[package]
+name = "wut"
+version = "0.1.0"
+edition = "2021"
+description = "What is my machine doing, and who is responsible? A process monitor you can read at a glance"
+repository = "https://github.com/terrabyteian/wut"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+libc = "0.2"
+ratatui = "0.29"
+unicode-width = "=0.2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
