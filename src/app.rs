@@ -181,14 +181,14 @@ impl App {
     }
 
     fn matches(&self, p: &Proc) -> bool {
-        if self.filter.is_empty() {
-            return true;
-        }
-        let needle = self.filter.to_lowercase();
+        self.filter.is_empty() || self.matches_text(p, &self.filter.to_lowercase())
+    }
+
+    fn matches_text(&self, p: &Proc, needle: &str) -> bool {
         let id = &p.identity;
         [&id.group, &id.name, &id.detail, &id.user]
             .iter()
-            .any(|s| s.to_lowercase().contains(&needle))
+            .any(|s| s.to_lowercase().contains(needle))
             || p.key.pid.to_string() == needle
     }
 
@@ -197,26 +197,29 @@ impl App {
     /// `may_rerank` allows changing the order between regular rankings, when
     /// the held one has become plainly wrong.
     fn rebuild(&mut self, mut rerank: bool, may_rerank: bool, now: Instant) {
-        let shown = self.view.procs.iter().filter(|p| self.matches(p));
+        let needle = self.filter.to_lowercase();
+        let shown = |p: &Proc| needle.is_empty() || self.matches_text(p, &needle);
+        let procs = &self.view.procs;
         let mut rows = Vec::new();
         if self.flat {
-            rows.extend(shown.filter(|p| !p.exited).map(|p| proc_row(p, false)));
+            let alive = procs.iter().filter(|p| !p.exited && shown(p));
+            rows.extend(alive.map(|p| proc_row(p, false)));
             self.arrange_top(&mut rows, &mut rerank, may_rerank);
         } else {
-            let groups = group(shown);
+            let filtered = (!needle.is_empty()).then(|| group(procs, shown));
+            let groups = filtered.as_ref().unwrap_or(&self.view.groups);
             let mut tops: Vec<Row> = groups
                 .iter()
-                .map(|g| group_row(g, self.open.contains(g.name)))
+                .map(|g| group_row(g, procs, self.open.contains(&g.name)))
                 .collect();
             self.arrange_top(&mut tops, &mut rerank, may_rerank);
             rows.reserve(tops.len());
             for top in tops {
-                let members = top
-                    .open
-                    .then(|| groups.iter().find(|g| *g.name == top.name));
+                let members = top.open.then(|| groups.iter().find(|g| g.name == top.name));
                 rows.push(top);
                 if let Some(g) = members.flatten() {
-                    let alive = g.members.iter().filter(|p| !p.exited);
+                    let alive = g.members.iter().map(|&i| &procs[i as usize]);
+                    let alive = alive.filter(|p| !p.exited);
                     let mut children: Vec<Row> = alive.map(|p| proc_row(p, true)).collect();
                     self.arrange(&mut children, rerank);
                     rows.extend(children);
@@ -253,12 +256,15 @@ impl App {
     }
 
     fn arrange(&self, rows: &mut [Row], rerank: bool) {
-        rows.sort_unstable_by(|a, b| self.compare(a, b));
+        let mut newcomers = rows;
         if !rerank {
-            // Stable, so newcomers stay sorted among themselves at the end.
+            // Those that have a place keep it; the others go to the end.
             let place = |r: &Row| self.rank.get(&r.key).copied().unwrap_or(usize::MAX);
-            rows.sort_by_cached_key(place);
+            newcomers.sort_by_cached_key(place);
+            let known = newcomers.partition_point(|r| self.rank.contains_key(&r.key));
+            newcomers = &mut newcomers[known..];
         }
+        newcomers.sort_unstable_by(|a, b| self.compare(a, b));
     }
 
     fn compare(&self, a: &Row, b: &Row) -> Ordering {
@@ -515,9 +521,11 @@ fn detail(p: &Proc) -> Detail {
     }
 }
 
-fn group_row(g: &Group, open: bool) -> Row {
-    let count = g.alive();
-    let busiest = g.members.iter().find(|p| !p.exited);
+fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
+    let count = g.alive;
+    let mut members = g.members.iter().map(|&i| &procs[i as usize]);
+    let estimated = members.clone().any(|p| p.estimated);
+    let busiest = members.find(|p| !p.exited);
     let single = busiest.filter(|_| count == 1);
     let detail = match (single, busiest) {
         (Some(p), _) => detail(p),
@@ -525,7 +533,7 @@ fn group_row(g: &Group, open: bool) -> Row {
         // Which of the forty helpers is it?
         (None, Some(p)) if p.cpu.unwrap_or(0.0) >= IDLE => {
             let id = &p.identity;
-            let what = if id.name == *g.name {
+            let what = if id.name == g.name {
                 &id.detail
             } else {
                 &id.name
@@ -541,7 +549,7 @@ fn group_row(g: &Group, open: bool) -> Row {
         child: false,
         open: open && count > 0,
         cpu: g.cpu,
-        estimated: g.members.iter().any(|p| p.estimated),
+        estimated,
         memory: g.memory,
         disk: g.disk,
         pid: single.filter(|p| !p.estimated).map(|p| p.key.pid),
@@ -597,13 +605,7 @@ pub mod tests {
     fn app(procs: Vec<Proc>) -> App {
         let mut a = App::new(host(), 250);
         a.page = 10;
-        a.update(
-            View {
-                procs,
-                ..View::default()
-            },
-            Instant::now(),
-        );
+        a.update(View::of(procs), Instant::now());
         a
     }
 
@@ -633,10 +635,7 @@ pub mod tests {
     fn rows_hold_their_place_between_rankings_while_values_move() {
         let mut a = app(vec![proc(1, "a", 0.9, 1), proc(2, "b", 0.1, 1)]);
         let t = a.ranked_at.unwrap();
-        let swapped = || View {
-            procs: vec![proc(1, "a", 0.80, 1), proc(2, "b", 0.84, 1)],
-            ..View::default()
-        };
+        let swapped = || View::of(vec![proc(1, "a", 0.80, 1), proc(2, "b", 0.84, 1)]);
         a.update(swapped(), t + Duration::from_millis(250));
         assert_eq!(names(&a), ["a", "b"]);
         assert_eq!(a.rows[0].cpu, Some(0.80));
@@ -647,10 +646,7 @@ pub mod tests {
     #[test]
     fn a_big_change_reorders_at_once_unless_the_user_is_choosing() {
         let start = || app(vec![proc(1, "a", 0.9, 1), proc(2, "b", 0.1, 1)]);
-        let flipped = || View {
-            procs: vec![proc(1, "a", 0.1, 1), proc(2, "b", 0.9, 1)],
-            ..View::default()
-        };
+        let flipped = || View::of(vec![proc(1, "a", 0.1, 1), proc(2, "b", 0.9, 1)]);
         let mut a = start();
         let soon = a.ranked_at.unwrap() + Duration::from_millis(250);
         a.update(flipped(), soon);

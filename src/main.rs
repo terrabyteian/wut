@@ -5,6 +5,7 @@ mod fast;
 mod format;
 mod identity;
 mod model;
+mod screen;
 mod sys;
 mod ui;
 
@@ -18,7 +19,8 @@ use clap::Parser;
 use crossterm::event::{Event, KeyEventKind};
 
 use app::{Action, App};
-use model::{group, Model, View};
+use model::{Model, View};
+use screen::Screen;
 use sys::{Collector, Sample, TopReading};
 
 /// What is my machine doing, and who is responsible?
@@ -83,14 +85,8 @@ fn main() -> Result<()> {
         }
         STOP.store(true, Ordering::Relaxed); // the terminal is gone
     });
-    let mut terminal = ratatui::init();
-    let result = run(
-        &mut terminal,
-        App::new(host, cli.interval),
-        model,
-        &rx,
-        &pace,
-    );
+    let mut screen = Screen::open()?;
+    let result = run(&mut screen, App::new(host, cli.interval), model, &rx, &pace);
     ratatui::restore();
     sys::helper::stop();
     result
@@ -127,13 +123,13 @@ fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Send
 }
 
 fn run(
-    terminal: &mut ratatui::DefaultTerminal,
+    screen: &mut Screen,
     mut app: App,
     mut model: Model,
     rx: &mpsc::Receiver<Msg>,
     pace: &Sender<u64>,
 ) -> Result<()> {
-    terminal.draw(|f| ui::draw(f, &mut app))?;
+    screen.draw(|f| ui::draw(f, &mut app))?;
     while !STOP.load(Ordering::Relaxed) {
         let mut next = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(m) => Some(m),
@@ -166,12 +162,7 @@ fn run(
                             let note = stop(&name, &targets, force);
                             app.say(note);
                         }
-                        Action::Suspend => {
-                            ratatui::restore();
-                            // SAFETY: stops this process until the shell resumes it.
-                            unsafe { libc::raise(libc::SIGTSTP) };
-                            *terminal = ratatui::init();
-                        }
+                        Action::Suspend => screen.suspend()?,
                     }
                     redraw = true;
                 }
@@ -181,7 +172,7 @@ fn run(
             next = rx.try_recv().ok();
         }
         if redraw {
-            terminal.draw(|f| ui::draw(f, &mut app))?;
+            screen.draw(|f| ui::draw(f, &mut app))?;
         }
     }
     Ok(())
@@ -261,7 +252,7 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
         "\n{:>8} {:>8} {:>10} {:>5}  APP",
         "CPU", "MEMORY", "DISK", "PROCS"
     )?;
-    let mut groups = group(&v.procs);
+    let mut groups: Vec<_> = v.groups.iter().collect();
     groups.sort_by(|a, b| b.cpu.unwrap_or(0.0).total_cmp(&a.cpu.unwrap_or(0.0)));
     for g in groups {
         let cpu = g.cpu.map_or("-".into(), percent);
@@ -270,8 +261,7 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
         writeln!(
             out,
             "{cpu:>8} {memory:>8} {disk:>10} {:>5}  {}",
-            g.alive(),
-            g.name
+            g.alive, g.name
         )?;
     }
     Ok(())

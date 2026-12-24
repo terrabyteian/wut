@@ -8,9 +8,10 @@ use anyhow::{ensure, Context, Result};
 
 use super::coalition::Coalitions;
 use super::iokit::{core_kinds, Registry};
+use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
-use crate::fast::{Map, Set};
+use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
 use crate::identity::{describe, Raw};
 
 /// `sizeof(struct kinfo_proc)` and the offsets we read, checked against the
@@ -28,13 +29,19 @@ mod kinfo {
 
 /// How often a process's command line is re-read. A process keeps its pid and
 /// start time across `exec`, so an identity cached forever can go stale.
-const REIDENTIFY: Duration = Duration::from_secs(30);
-/// Most processes do nothing most of the time. One that has used no CPU for
-/// `QUIET_AFTER` is read only every `QUIET_EVERY`, until it does. Counters are
-/// cumulative, so this can delay a wake-up on screen but never lose any use.
-const QUIET_AFTER: Duration = Duration::from_secs(2);
-const QUIET_EVERY: Duration = Duration::from_millis(500);
+const REIDENTIFY: Nanos = 60 * SEC;
+/// The whole process table is 650 bytes a process, and hardly any of it is ever
+/// news. Which pids exist is read every time; the table only when many are new,
+/// and this often to notice a process that became another program. For our own
+/// processes that shows sooner, see `Known::image`.
+const TABLE_EVERY: Nanos = 5 * SEC;
+/// Reading one entry costs the kernel a walk through the table, so from here on
+/// it is cheaper to have it whole.
+const SINGLY: usize = 6;
+/// The unit of `Ticks` here.
+const TICK: Nanos = 10 * MS;
 const RESCAN_DRIVES: Duration = Duration::from_secs(5);
+const RELIST_INTERFACES: Duration = Duration::from_secs(5);
 
 extern "C" {
     fn mach_timebase_info(info: *mut u32) -> c_int;
@@ -42,53 +49,64 @@ extern "C" {
 
 type ResponsibleFn = unsafe extern "C" fn(c_int) -> c_int;
 
-/// The last reading of a counter that may be left alone for a while.
-struct Reading<T> {
-    value: T,
-    read_at: Instant,
-    changed_at: Instant,
+/// What the process table says about one process.
+#[derive(Clone, Copy, PartialEq)]
+struct Entry {
+    key: ProcKey,
+    comm: [u8; kinfo::COMM_LEN],
+    uid: u32,
+    ppid: i32,
 }
 
-impl<T: Copy> Reading<T> {
-    /// `cpu` is what decides whether the process did anything.
-    fn refresh(
-        slot: &mut Option<Self>,
-        now: Instant,
-        cpu: fn(&T) -> u64,
-        read: impl FnOnce() -> Option<T>,
-    ) -> Option<T> {
-        if let Some(r) = slot {
-            // A little slack, or a sample arriving 1 ms early would skip two.
-            let due = now - r.read_at + Duration::from_millis(20) >= QUIET_EVERY;
-            if now - r.changed_at >= QUIET_AFTER && !due {
-                return Some(r.value);
-            }
-        }
-        let value = read();
-        *slot = value.map(|value| Reading {
-            value,
-            read_at: now,
-            changed_at: match slot {
-                Some(r) if cpu(&r.value) == cpu(&value) => r.changed_at,
-                _ => now,
+impl Entry {
+    fn parse(k: &[u8; kinfo::SIZE]) -> Self {
+        let mut comm = [0; kinfo::COMM_LEN];
+        comm.copy_from_slice(&k[kinfo::COMM..kinfo::COMM + kinfo::COMM_LEN]);
+        Entry {
+            key: ProcKey {
+                pid: i32_at(k, kinfo::PID),
+                start_us: start_us(k),
             },
-        });
-        value
+            comm,
+            uid: i32_at(k, kinfo::UID) as u32,
+            ppid: i32_at(k, kinfo::PPID),
+        }
     }
 }
 
 struct Known {
-    comm: [u8; kinfo::COMM_LEN],
+    entry: Entry,
+    /// It has another name than when it was identified.
+    renamed: bool,
     identity: Arc<Identity>,
-    read_at: Option<Instant>,
+    read_at: Option<Nanos>,
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
     /// The kernel would not report its usage. Asked again only when the
     /// identity is re-read, since a third of all processes always refuse.
     refused: bool,
     usage: Option<Reading<Usage>>,
+    /// The UUID of its executable, which comes with its usage.
+    image: Option<u128>,
     coalition: Option<u64>,
     seen: u64,
+}
+
+impl Known {
+    fn new(entry: Entry, coalitions: &Coalitions) -> Self {
+        Known {
+            entry,
+            renamed: false,
+            identity: Arc::default(),
+            read_at: None,
+            confirmed: false,
+            refused: false,
+            usage: None,
+            image: None,
+            seen: 0,
+            coalition: coalitions.of(entry.key.pid),
+        }
+    }
 }
 
 pub struct Collector {
@@ -99,12 +117,19 @@ pub struct Collector {
     registry: Registry,
     coalitions: Coalitions,
     scanned_at: Instant,
-    known: Map<ProcKey, Known>,
+    known: Map<i32, Known>,
+    /// As in the last sample.
+    pids: Vec<i32>,
+    table_at: Option<Nanos>,
+    generation: u64,
+    /// Some process has to be looked at again.
+    unsettled: bool,
     users: Map<u32, Arc<str>>,
     home: String,
     totals: Map<u64, Option<Reading<Coalition>>>,
     responsible: Option<ResponsibleFn>,
-    generation: u64,
+    clock: Clock,
+    quiet: Quiet,
     buf: Vec<u8>,
     args_buf: Vec<u8>,
     net: NetCounters,
@@ -140,11 +165,16 @@ impl Collector {
             coalitions: Coalitions::new(),
             scanned_at: Instant::now(),
             known: Map::default(),
+            pids: Vec::new(),
+            table_at: None,
+            generation: 0,
+            unsettled: false,
             users: Map::default(),
             home: std::env::var("HOME").unwrap_or_default(),
             totals: Map::default(),
             responsible,
-            generation: 0,
+            clock: Clock::start(),
+            quiet: Quiet::default(),
             buf: Vec::new(),
             args_buf: vec![0; sysctl_u64(c"kern.argmax").unwrap_or(1 << 20) as usize],
             net: NetCounters::default(),
@@ -171,11 +201,12 @@ impl Collector {
             self.scanned_at = Instant::now();
         }
         let at = Instant::now();
-        let (procs, coalitions) = self.procs()?;
+        let cores = self.cores()?;
+        let (procs, coalitions) = self.procs(&cores)?;
 
         Ok(Sample {
             at,
-            cores: self.cores()?,
+            cores,
             procs,
             coalitions,
             memory: self.memory()?,
@@ -255,26 +286,37 @@ impl Collector {
         })
     }
 
-    fn procs(&mut self) -> Result<(Vec<RawProc>, Vec<Coalition>)> {
-        let mut buf = std::mem::take(&mut self.buf);
-        let len = all_processes(&mut buf)?;
-        self.generation += 1;
-        let mut out = Vec::with_capacity(len / kinfo::SIZE);
-        let mut readable = Set::default();
+    fn procs(&mut self, cores: &[Ticks]) -> Result<(Vec<RawProc>, Vec<Coalition>)> {
+        let now = self.clock.now();
+        let mut quiet = self.quiet;
+        quiet.begin(now, cores.iter().map(|c| c.busy).sum::<u64>() * TICK);
+        self.find_processes(now)?;
         let mut all = std::mem::take(&mut self.known);
-        let now = Instant::now();
-        for k in buf[..len].as_chunks::<{ kinfo::SIZE }>().0 {
-            let key = ProcKey {
-                pid: i32_at(k, kinfo::PID),
-                start_us: start_us(k),
-            };
-            let known = self.identify(&mut all, key, k, now);
+        self.unsettled = false;
+        let mut out = Vec::with_capacity(all.len());
+        let mut readable = Set::default();
+        for known in all.values_mut() {
+            let key = known.entry.key;
+            self.identify(known, now);
             let usage = if known.refused {
                 None
             } else {
-                Reading::refresh(&mut known.usage, now, |u| u.cpu_ns, || self.usage(key.pid))
+                let mut image = known.image;
+                let read = || {
+                    let (usage, running) = self.usage(key.pid)?;
+                    image = Some(running);
+                    Some(usage)
+                };
+                let usage = quiet.read(&mut known.usage, |u| u.cpu_ns, read);
+                if known.image.is_some() && image != known.image {
+                    known.confirmed = false; // it called `exec`; look again
+                }
+                known.image = image;
+                usage
             };
             known.refused = usage.is_none();
+            let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
+            self.unsettled |= !known.confirmed;
             if let (Some(id), Some(_)) = (known.coalition, usage) {
                 readable.insert(id);
             }
@@ -282,12 +324,10 @@ impl Collector {
                 key,
                 identity: known.identity.clone(),
                 usage,
+                fresh,
                 coalition: known.coalition,
             });
         }
-        self.buf = buf;
-        let generation = self.generation;
-        all.retain(|_, k| k.seen == generation);
         self.known = all;
 
         let mut old = std::mem::take(&mut self.totals);
@@ -302,11 +342,12 @@ impl Collector {
                     let (ticks, disk) = self.coalitions.usage(id)?;
                     Some(Coalition {
                         id,
+                        fresh: true,
                         cpu_ns: self.nanoseconds(ticks),
                         disk,
                     })
                 };
-                let found = Reading::refresh(&mut slot, now, |c| c.cpu_ns, read).is_some();
+                let found = quiet.read(&mut slot, |c| c.cpu_ns, read).is_some();
                 if found {
                     self.totals.insert(id, slot);
                 }
@@ -316,7 +357,12 @@ impl Collector {
                 p.coalition = None;
             }
         }
-        let totals = self.totals.values().flatten().map(|r| r.value).collect();
+        self.quiet = quiet;
+        let totals = self.totals.values().flatten().map(|r| Coalition {
+            fresh: quiet.is_fresh(r),
+            ..r.value
+        });
+        let totals = totals.collect();
         Ok((out, totals))
     }
 
@@ -326,7 +372,8 @@ impl Collector {
         (u128::from(ticks) * u128::from(self.timebase.0) / u128::from(self.timebase.1)) as u64
     }
 
-    fn usage(&self, pid: i32) -> Option<Usage> {
+    /// Also says which executable is running.
+    fn usage(&self, pid: i32) -> Option<(Usage, u128)> {
         // SAFETY: the buffer is the struct the V2 flavor fills in.
         let r = unsafe {
             let mut r: libc::rusage_info_v2 = std::mem::zeroed();
@@ -336,61 +383,88 @@ impl Collector {
             r
         };
 
-        Some(Usage {
+        let usage = Usage {
             cpu_ns: self.nanoseconds(r.ri_user_time + r.ri_system_time),
             footprint: r.ri_phys_footprint,
             disk: Some(Flow {
                 read: r.ri_diskio_bytesread,
                 written: r.ri_diskio_byteswritten,
             }),
-        })
+        };
+        Some((usage, u128::from_ne_bytes(r.ri_uuid)))
     }
 
-    /// Finds what we know about a process, reading it first if that is due.
-    fn identify<'a>(
-        &mut self,
-        all: &'a mut Map<ProcKey, Known>,
-        key: ProcKey,
-        k: &[u8],
-        now: Instant,
-    ) -> &'a mut Known {
-        let mut comm = [0; kinfo::COMM_LEN];
-        comm.copy_from_slice(&k[kinfo::COMM..kinfo::COMM + kinfo::COMM_LEN]);
-        let known = all.entry(key).or_insert_with(|| Known {
-            comm,
-            identity: Arc::default(),
-            read_at: None,
-            confirmed: false,
-            refused: false,
-            usage: None,
-            coalition: self.coalitions.of(key.pid),
-            seen: 0,
-        });
+    /// Brings `known` up to date with the processes that exist.
+    fn find_processes(&mut self, now: Nanos) -> Result<()> {
+        let pids = all_pids(self.pids.len())?;
+        let table_due = self.table_at.is_none_or(|t| now - t >= TABLE_EVERY);
+        if pids == self.pids && !table_due && !self.unsettled {
+            return Ok(());
+        }
+        self.generation += 1;
+        // A new process is looked at twice: it can be caught before its `exec`.
+        let mut news = Vec::new();
+        for pid in &pids {
+            match self.known.get_mut(pid) {
+                Some(k) if k.confirmed => k.seen = self.generation,
+                _ => news.push(*pid),
+            }
+        }
+        if table_due || news.len() > SINGLY {
+            self.table_at = Some(now);
+            let mut buf = std::mem::take(&mut self.buf);
+            let len = all_processes(&mut buf)?;
+            for k in buf[..len].as_chunks::<{ kinfo::SIZE }>().0 {
+                self.found(Entry::parse(k));
+            }
+            self.buf = buf;
+        } else {
+            // One without an entry is gone again already.
+            for entry in news.into_iter().filter_map(entry_of) {
+                self.found(entry);
+            }
+        }
+        let generation = self.generation;
+        self.known.retain(|_, k| k.seen == generation);
+        self.pids = pids;
+        Ok(())
+    }
+
+    fn found(&mut self, entry: Entry) {
+        let new = || Known::new(entry, &self.coalitions);
+        let known = self.known.entry(entry.key.pid).or_insert_with(new);
+        if known.entry.key != entry.key {
+            *known = Known::new(entry, &self.coalitions); // a reused pid
+        }
+        known.renamed |= known.entry.comm != entry.comm;
+        known.entry = entry;
         known.seen = self.generation;
-        let same = known.comm == comm;
+    }
+
+    /// Reads who a process is, if that is due.
+    fn identify(&mut self, known: &mut Known, now: Nanos) {
         let fresh = |t| now - t < REIDENTIFY;
-        if same && known.confirmed && known.read_at.is_some_and(fresh) {
-            return known;
+        if !known.renamed && known.confirmed && known.read_at.is_some_and(fresh) {
+            return;
         }
         // Once per process, so the first batch does not stay in step and land
         // on a single sample every time.
-        let first_confirmation = same && !known.confirmed && known.read_at.is_some();
-        let spread = REIDENTIFY.as_millis() as u64;
-        let ahead = if first_confirmation {
-            key.pid as u64 * 37 % spread
+        let again = !known.renamed && known.read_at.is_some();
+        let ahead = if again && !known.confirmed {
+            known.entry.key.pid as u64 * 37 * MS % REIDENTIFY
         } else {
             0
         };
-        known.confirmed = same && known.read_at.is_some();
-        known.comm = comm;
-        known.identity = Arc::new(self.read_identity(key.pid, &comm, k));
-        known.read_at = Some(now - Duration::from_millis(ahead));
+        known.confirmed = again;
+        known.renamed = false;
+        known.identity = Arc::new(self.read_identity(&known.entry));
+        known.read_at = Some(now - ahead);
         known.refused = false;
-        known
     }
 
-    fn read_identity(&mut self, pid: i32, comm: &[u8], k: &[u8]) -> Identity {
-        let comm = c_text(comm);
+    fn read_identity(&mut self, entry: &Entry) -> Identity {
+        let pid = entry.key.pid;
+        let comm = c_text(&entry.comm);
         let path = pid_path(pid);
         let args = self.args(pid);
         let responsible = self
@@ -408,11 +482,10 @@ impl Collector {
             program: None,
             home: &self.home,
         });
-        let uid = i32_at(k, kinfo::UID) as u32;
         let user = self
             .users
-            .entry(uid)
-            .or_insert_with(|| user_name(uid).into())
+            .entry(entry.uid)
+            .or_insert_with(|| user_name(entry.uid).into())
             .clone();
         Identity {
             group: group.into(),
@@ -420,7 +493,7 @@ impl Collector {
             detail: detail.into(),
             path,
             user,
-            ppid: i32_at(k, kinfo::PPID),
+            ppid: entry.ppid,
         }
     }
 
@@ -466,6 +539,28 @@ fn parse_args(buf: &[u8]) -> Vec<String> {
         .take(argc)
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect()
+}
+
+/// Zombies included, like the process table. `expected` is a hint.
+fn all_pids(expected: usize) -> Result<Vec<i32>> {
+    let mut pids = vec![0i32; (expected + 256).max(2048)];
+    for _ in 0..8 {
+        let room = size_of_val(&pids[..]) as c_int;
+        // SAFETY: the buffer has the size we pass.
+        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), room) };
+        ensure!(
+            n > 0,
+            "could not list processes: {}",
+            std::io::Error::last_os_error()
+        );
+        // A full buffer means that some may have been left out.
+        if (n as usize) < pids.len() {
+            pids.truncate(n as usize);
+            return Ok(pids);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    anyhow::bail!("the process list keeps growing")
 }
 
 fn all_processes(buf: &mut Vec<u8>) -> Result<usize> {
@@ -603,64 +698,36 @@ fn space() -> Option<(u64, u64)> {
 /// Per-interface byte counts, unwrapped.
 #[derive(Default)]
 struct NetCounters {
+    /// The interfaces that count, and when that was last looked up.
+    physical: Vec<c_int>,
+    listed_at: Option<Instant>,
+    highest: Option<c_int>,
     /// Interface index → last raw reading.
-    last: Map<u16, Flow>,
-    /// Interface index → whether it counts. Names are slow to look up.
-    physical: Map<u16, bool>,
+    last: Map<c_int, Flow>,
     total: Flow,
 }
 
 impl NetCounters {
+    /// Asks for each interface by itself. The usual list of all of them comes
+    /// with every address, and takes the kernel far longer.
     fn read(&mut self) -> Option<Flow> {
-        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
-        let mut len = 0;
-        // SAFETY: the usual two-step sysctl; the first call only asks for the size.
-        let buf = unsafe {
-            let null = std::ptr::null_mut();
-            if libc::sysctl(mib.as_mut_ptr(), 6, null, &mut len, null, 0) != 0 {
-                return None;
-            }
-            len += 4096;
-            let mut buf = vec![0u8; len];
-            if libc::sysctl(
-                mib.as_mut_ptr(),
-                6,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                null,
-                0,
-            ) != 0
-            {
-                return None;
-            }
-            buf.truncate(len);
-            buf
-        };
-        let mut rest = &buf[..];
-        while rest.len() >= 4 {
-            let size = usize::from(u16::from_ne_bytes([rest[0], rest[1]]));
-            if size == 0 || size > rest.len() {
-                break;
-            }
-            let (msg, tail) = rest.split_at(size);
-            rest = tail;
-            if i32::from(msg[3]) != libc::RTM_IFINFO2 || size < size_of::<libc::if_msghdr2>() {
+        let highest = interfaces(IFMIB_SYSTEM, IFMIB_IFCOUNT, None);
+        let current = |t: Instant| t.elapsed() < RELIST_INTERFACES;
+        if highest != self.highest || !self.listed_at.is_some_and(current) {
+            self.highest = highest;
+            self.listed_at = Some(Instant::now());
+            let physical = |&i: &c_int| interface(i).is_some_and(|d| is_physical(&d.name));
+            self.physical = (1..=highest?).filter(physical).collect();
+        }
+        for &index in &self.physical {
+            let Some(data) = interface(index) else {
                 continue;
-            }
-            // SAFETY: size checked above; the buffer has no alignment guarantee.
-            let m = unsafe { std::ptr::read_unaligned(msg.as_ptr().cast::<libc::if_msghdr2>()) };
-            if !*self
-                .physical
-                .entry(m.ifm_index)
-                .or_insert_with(|| is_physical(m.ifm_index))
-            {
-                continue;
-            }
-            let now = Flow {
-                read: m.ifm_data.ifi_ibytes,
-                written: m.ifm_data.ifi_obytes,
             };
-            if let Some(last) = self.last.insert(m.ifm_index, now) {
+            let now = Flow {
+                read: data.data.ifi_ibytes,
+                written: data.data.ifi_obytes,
+            };
+            if let Some(last) = self.last.insert(index, now) {
                 self.total.read += advance(last.read, now.read);
                 self.total.written += advance(last.written, now.written);
             }
@@ -669,18 +736,58 @@ impl NetCounters {
     }
 }
 
+// From <net/if_mib.h>.
+const NETLINK_GENERIC: c_int = 0;
+const IFMIB_SYSTEM: c_int = 1;
+const IFMIB_IFCOUNT: c_int = 1;
+const IFMIB_IFDATA: c_int = 2;
+const IFDATA_GENERAL: c_int = 1;
+
+/// `struct ifmibdata`; the sysctl fails if the size is not what it expects.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IfMibData {
+    name: [u8; libc::IF_NAMESIZE],
+    flags_and_queues: [u32; 9],
+    data: libc::if_data64,
+}
+
+fn interface(index: c_int) -> Option<IfMibData> {
+    interfaces(IFMIB_IFDATA, index, Some(IFDATA_GENERAL))
+}
+
+/// Reads one value of the interface MIB.
+fn interfaces<T: Copy>(table: c_int, row: c_int, column: Option<c_int>) -> Option<T> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_LINK,
+        NETLINK_GENERIC,
+        table,
+        row,
+        column.unwrap_or(0),
+    ];
+    let names = if column.is_some() { 6 } else { 5 };
+    let mut out = std::mem::MaybeUninit::<T>::zeroed();
+    let mut len = size_of::<T>();
+    // SAFETY: `len` is the size of `out`; it is read only when fully written,
+    // and only types that are valid for any bytes are asked for.
+    unsafe {
+        let rc = libc::sysctl(
+            mib.as_mut_ptr(),
+            names,
+            out.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        );
+        (rc == 0 && len == size_of::<T>()).then(|| out.assume_init())
+    }
+}
+
 /// VPN tunnels, bridges and VM networks carry traffic that also crosses a
 /// physical interface, so only the physical ones are counted.
-fn is_physical(index: u16) -> bool {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: the buffer has the required IF_NAMESIZE.
-    let name = unsafe {
-        if libc::if_indextoname(index.into(), name.as_mut_ptr()).is_null() {
-            return false;
-        }
-        CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned()
-    };
-    name.starts_with("en") || name.starts_with("pdp_ip")
+fn is_physical(name: &[u8]) -> bool {
+    name.starts_with(b"en") || name.starts_with(b"pdp_ip")
 }
 
 /// macOS hands some processes counters cut to 32 bits, which wrap every 4 GB.
@@ -694,8 +801,8 @@ fn advance(last: u64, now: u64) -> u64 {
     }
 }
 
-/// When the process that has this pid now was started.
-pub fn started(pid: i32) -> Option<u64> {
+/// The process table's entry for one process.
+fn entry_of(pid: i32) -> Option<Entry> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut buf = [0u8; kinfo::SIZE];
     let mut len = buf.len();
@@ -710,7 +817,12 @@ pub fn started(pid: i32) -> Option<u64> {
             0,
         )
     };
-    (rc == 0 && len == kinfo::SIZE).then(|| start_us(&buf))
+    (rc == 0 && len == kinfo::SIZE).then(|| Entry::parse(&buf))
+}
+
+/// When the process that has this pid now was started.
+pub fn started(pid: i32) -> Option<u64> {
+    Some(entry_of(pid)?.key.start_us)
 }
 
 #[cfg(test)]
@@ -732,43 +844,18 @@ mod tests {
         assert_eq!(advance(5_000_000_000, 10), 0);
     }
 
-    #[test]
-    fn quiet_counters_are_read_less_often_until_they_move() {
-        let t0 = Instant::now();
-        let mut slot = None;
-        let mut reads = 0;
-        let mut at = |ms: u64, value: u64| {
-            let now = t0 + Duration::from_millis(ms);
-            Reading::refresh(
-                &mut slot,
-                now,
-                |v| *v,
-                || {
-                    reads += 1;
-                    Some(value)
-                },
-            );
-            reads
-        };
-        // Still being watched closely for the first two seconds.
-        assert_eq!((0..8).map(|i| at(i * 250, 5)).last(), Some(8));
-        assert_eq!((at(2000, 5), at(2250, 5), at(2500, 5)), (8, 9, 9));
-        // It moved: noticed at the next read, then read every time again.
-        assert_eq!((at(2750, 6), at(3000, 7), at(3250, 8)), (10, 11, 12));
-    }
-
     /// Guards the timebase conversion and the struct offsets on real hardware.
     #[test]
     fn a_busy_thread_reads_as_the_cpu_time_it_used() {
         let mut c = Collector::new().unwrap();
         assert!(!c.host().clusters.iter().any(|k| k.cores.is_empty()));
         let me = std::process::id() as i32;
-        let before = (c.usage(me).unwrap().cpu_ns, unix::own_cpu_ns());
+        let before = (c.usage(me).unwrap().0.cpu_ns, unix::own_cpu_ns());
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(300) {
             std::hint::black_box(0);
         }
-        let native = c.usage(me).unwrap().cpu_ns - before.0;
+        let native = c.usage(me).unwrap().0.cpu_ns - before.0;
         let posix = unix::own_cpu_ns() - before.1;
         let off = (native as f64 / posix as f64 - 1.0).abs();
         assert!(

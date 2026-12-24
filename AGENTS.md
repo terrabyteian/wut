@@ -18,11 +18,13 @@ hopping around. Weigh every change against that:
 
 - `src/sys/`: the only platform code. `mod.rs` has the types a collector must
   supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `helper.rs`) and
-  `linux.rs` supply them; `unix.rs` is what both do the same way. Wording that
-  differs between systems is in `sys::WORDS`.
+  `linux.rs` supply them; `unix.rs` is what both do the same way, and `quiet.rs`
+  decides which idle processes can go unread. Wording that differs between
+  systems is in `sys::WORDS`.
 - `src/identity.rs`: which app a process belongs to, and what to call it.
 - `src/model.rs`: counters to rates, and grouping. No I/O.
-- `src/app.rs`, `src/ui.rs`: input and state, then drawing.
+- `src/app.rs`, `src/ui.rs`: input and state, then drawing. `src/screen.rs` puts
+  the result on the terminal.
 
 ## Conventions
 

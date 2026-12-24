@@ -79,9 +79,12 @@ where the driver publishes it in `/sys`, which is AMD only.
 
 ## Cost
 
-About 3% of one core at 4 refreshes per second and 1% at one, everything
+About 2% of one core at 4 refreshes per second and 1% at one, everything
 included, with a thousand processes on an M5 Pro under macOS. `top` takes 8% at one per
 second. The title line shows what wut is using right now.
+
+Idle processes are read once a second, or twice when something is using CPU time
+that the ones being watched do not explain.
 
 ## License
 

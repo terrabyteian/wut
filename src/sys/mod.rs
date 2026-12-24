@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime};
 use crate::fast::Map;
 use crate::identity::Identity;
 
+mod quiet;
 mod unix;
 pub use unix::{own_cpu_ns, signal};
 
@@ -168,6 +169,9 @@ pub struct RawProc {
     pub identity: Arc<Identity>,
     /// `None` when the kernel refuses to tell us, which is not the same as 0.
     pub usage: Option<Usage>,
+    /// `usage` was read for this sample. If not, it repeats an earlier one,
+    /// because the process has been idle.
+    pub fresh: bool,
     /// Where to look instead when `usage` is refused. Only set when every
     /// member is refused, so the total speaks for nobody we can already see.
     pub coalition: Option<u64>,
@@ -186,6 +190,52 @@ pub struct Usage {
 #[derive(Clone, Copy, Debug)]
 pub struct Coalition {
     pub id: u64,
+    /// As in `RawProc`.
+    pub fresh: bool,
     pub cpu_ns: u64,
     pub disk: Flow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// The collectors skip whatever they believe has not changed. This is what
+    /// they must not miss.
+    #[test]
+    fn a_process_is_found_followed_through_exec_and_forgotten() {
+        let mut c = Collector::new().unwrap();
+        for _ in 0..3 {
+            c.sample().unwrap(); // everybody else is old news by now
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read x; exec sleep 60"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut look = || {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = c.sample().unwrap();
+            let p = s.procs.into_iter().find(|p| p.key.pid == pid)?;
+            assert_eq!(Some(p.key.start_us), started(pid));
+            assert!(p.usage.is_some());
+            Some(p.identity.name.to_string())
+        };
+        let before = look().expect("a new process is seen at once");
+        assert_ne!(before, "sleep");
+        assert_eq!(look(), Some(before));
+
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        // Seen by one sample, looked up by the next.
+        let names = [look(), look(), look()];
+        assert_eq!(names[2].as_deref(), Some("sleep"), "{names:?}");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(look(), None);
+    }
 }
