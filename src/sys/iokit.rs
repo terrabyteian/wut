@@ -57,7 +57,8 @@ struct Cf(CFTypeRef);
 
 impl Cf {
     fn own(r: CFTypeRef) -> Option<Cf> {
-        (!r.is_null()).then_some(Cf(r))
+        // Not `then_some`: that would build, and drop, a `Cf` around null.
+        (!r.is_null()).then(|| Cf(r))
     }
     fn string(s: &str) -> Option<Cf> {
         let c = CString::new(s).ok()?;
@@ -112,8 +113,11 @@ fn as_text(v: CFTypeRef) -> Option<String> {
             (CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, CF_UTF8) != 0)
                 .then(|| CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
         } else if kind == CFDataGetTypeID() {
-            let len = CFDataGetLength(v).max(0) as usize;
-            let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(v), len);
+            let (start, len) = (CFDataGetBytePtr(v), CFDataGetLength(v));
+            if start.is_null() || len <= 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(start, len as usize);
             Some(
                 String::from_utf8_lossy(bytes)
                     .trim_end_matches('\0')
@@ -259,4 +263,18 @@ pub fn core_kinds() -> Vec<(usize, String)> {
             Some((id as usize, as_text(c.property("cluster-type")?.0)?))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_property_is_none() {
+        // Virtual Macs have no cluster types, for example.
+        assert!(Cf::own(std::ptr::null()).is_none());
+        let class = services(c"IOPlatformExpertDevice");
+        assert!(class[0].property("wut has no such property").is_none());
+        assert!(class[0].inherited("wut has no such property").is_none());
+    }
 }

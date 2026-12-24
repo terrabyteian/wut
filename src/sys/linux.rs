@@ -648,6 +648,7 @@ mod tests {
     #[test]
     fn a_busy_thread_reads_as_the_cpu_time_it_used() {
         let mut c = Collector::new().unwrap();
+        assert!(!c.host().clusters.iter().any(|k| k.cores.is_empty()));
         let me = std::process::id() as i32;
         let cpu = |c: &mut Collector| {
             let s = c.sample().unwrap();
