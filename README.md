@@ -3,6 +3,8 @@
 **What is my machine doing, and who is responsible?** One screen, readable at a
 glance, no tabs. For macOS on Apple Silicon, and Linux on x86_64 and arm64.
 
+![wut on a small server: a build and a video encode start and the top line names them, nginx is opened to show its processes, and ffmpeg is stopped after a question](docs/demo.gif)
+
 Docs: <https://terrabyteian.github.io/wut/>
 
 ## Install
