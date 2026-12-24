@@ -184,8 +184,8 @@ impl Nvml {
                 sensors: vec![Spot {
                     name: "core".into(),
                     celsius,
+                    limit: c.limit,
                 }],
-                limit: c.limit,
                 watts: power.map(|p| p / 1000.0),
             })
         })

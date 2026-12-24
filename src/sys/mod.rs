@@ -243,10 +243,8 @@ pub struct Part {
     pub kind: Kind,
     /// As its owner would call it: "Samsung 990 PRO", not "nvme0".
     pub name: Arc<str>,
-    /// At least one. The hottest speaks for the part.
+    /// At least one.
     pub sensors: Vec<Spot>,
-    /// Where it slows itself down or shuts off, as the part itself reports it.
-    pub limit: Option<f64>,
     pub watts: Option<f64>,
 }
 
@@ -255,6 +253,21 @@ pub struct Spot {
     /// Unique within its part.
     pub name: Arc<str>,
     pub celsius: f64,
+    /// Where the part slows itself down or shuts off because of this sensor, as
+    /// it reports that itself. Two sensors of a part can have different ones.
+    pub limit: Option<f64>,
+}
+
+impl Part {
+    /// The sensor that speaks for the part: the one closest to its own limit, or
+    /// if none has a limit, the hottest.
+    pub fn speaker(&self) -> Option<&Spot> {
+        let room = |s: &Spot| s.limit.map_or(f64::INFINITY, |l| l - s.celsius);
+        self.sensors.iter().min_by(|a, b| {
+            let hotter = b.celsius.total_cmp(&a.celsius);
+            room(a).total_cmp(&room(b)).then(hotter)
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

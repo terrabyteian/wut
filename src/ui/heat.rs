@@ -254,8 +254,8 @@ fn part_row(p: &Part, open: bool, c: &Columns) -> Line<'static> {
 
 fn sensor_row(p: &Part, name: &str, trace: &Trace, c: &Columns) -> Line<'static> {
     let text = fit(&format!("  {name}"), c.name.saturating_sub(1)) + " ";
-    let hottest = p.heat.now <= trace.now;
-    let style = if hottest { Style::new() } else { dim() };
+    let speaks = p.heat.now == trace.now;
+    let style = if speaks { Style::new() } else { dim() };
     let mut spans = vec![Span::styled(text, style)];
     figures(&mut spans, p, trace, c);
     spans.push(Span::raw(" ".repeat(c.limit + c.power)));

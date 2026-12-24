@@ -16,12 +16,16 @@ const PLAUSIBLE: std::ops::Range<f64> = 1.0..150.0;
 /// Some firmware reports nonsense for a limit, 65261.8° for example.
 const LIMITS: std::ops::Range<f64> = 30.0..150.0;
 
+struct Sensor {
+    name: Arc<str>,
+    file: PathBuf,
+    limit: Option<f64>,
+}
+
 struct Chip {
     kind: Kind,
     name: Arc<str>,
-    /// Name and file.
-    sensors: Vec<(Arc<str>, PathBuf)>,
-    limit: Option<f64>,
+    sensors: Vec<Sensor>,
     /// In microwatts.
     power: Option<PathBuf>,
     /// A graphics card's own, in bytes.
@@ -156,21 +160,20 @@ impl Thermometer {
                 continue;
             };
             let kind = kind_of(&driver);
-            let mut sensors: Vec<(Arc<str>, PathBuf)> = Vec::new();
-            let mut limit: Option<f64> = None;
+            let mut sensors: Vec<Sensor> = Vec::new();
             for n in inputs(&dir, "temp") {
                 let file = |what: &str| dir.join(format!("temp{n}_{what}"));
                 // Tctl is what AMD's cooling goes by; on some models it is set
                 // higher than the temperature, which is then Tdie.
                 let label = text(&file("label")).unwrap_or_else(|| format!("sensor {n}"));
-                let name = unique(label, |n| sensors.iter().any(|(s, _)| **s == *n));
-                sensors.push((name, file("input")));
-                let own = degrees(&file("crit")).filter(|c| LIMITS.contains(c));
-                // The strictest, as one sensor at its limit is enough.
-                limit = [limit, own].into_iter().flatten().reduce(f64::min);
+                sensors.push(Sensor {
+                    name: unique(label, |n| sensors.iter().any(|s| *s.name == *n)),
+                    file: file("input"),
+                    limit: degrees(&file("crit")).filter(|c| LIMITS.contains(c)),
+                });
             }
-            if sensors.iter().any(|(s, _)| &**s == "Tdie") {
-                sensors.retain(|(s, _)| &**s != "Tctl");
+            if sensors.iter().any(|s| &*s.name == "Tdie") {
+                sensors.retain(|s| &*s.name != "Tctl");
             }
             if !sensors.is_empty() {
                 let name = title(kind, &driver, &dir.join("device"));
@@ -180,7 +183,6 @@ impl Thermometer {
                     kind,
                     name: unique(name, |n| chips.iter().any(|c| *c.name == *n)),
                     sensors,
-                    limit,
                     power: power.into_iter().find(|f| number(f).is_some()),
                     memory: number(&dir.join("device/mem_info_vram_total")).unwrap_or(0.0) as u64,
                 });
@@ -224,11 +226,12 @@ impl Thermometer {
             .iter()
             .filter(|c| seen || !c.disturbed)
             .filter_map(|c| {
-                let spots = c.sensors.iter().filter_map(|(name, file)| {
-                    let celsius = degrees(file).filter(|c| PLAUSIBLE.contains(c))?;
+                let spots = c.sensors.iter().filter_map(|s| {
+                    let celsius = degrees(&s.file).filter(|c| PLAUSIBLE.contains(c))?;
                     Some(Spot {
-                        name: name.clone(),
+                        name: s.name.clone(),
                         celsius,
+                        limit: s.limit,
                     })
                 });
                 let sensors: Vec<Spot> = spots.collect();
@@ -237,7 +240,6 @@ impl Thermometer {
                     kind: c.kind,
                     name: c.name.clone(),
                     sensors,
-                    limit: c.limit,
                     watts: own().or(processor.filter(|_| &*c.name == "CPU")),
                 })
             })
@@ -278,27 +280,29 @@ impl Energy {
             None => (now.1 + self.wraps_at).checked_sub(before)?,
         };
         let seconds = (now.0 - then).as_secs_f64();
-        (seconds > 0.0).then(|| used as f64 / 1e6 / seconds)
+        (seconds > 0.0).then_some(used as f64 / 1e6 / seconds)
     }
 }
 
 /// Boards without a driver of the other kind, most of them ARM.
 fn zones(dir: &Path) -> Option<Chip> {
-    let mut sensors: Vec<(Arc<str>, PathBuf)> = Vec::new();
+    let mut sensors: Vec<Sensor> = Vec::new();
     for zone in entries(dir) {
         let Some(name) = text(&zone.join("type")).filter(|t| kind_of(t) == Kind::Cpu) else {
             continue;
         };
         if degrees(&zone.join("temp")).is_some() {
-            let name = unique(name, |n| sensors.iter().any(|(s, _)| **s == *n));
-            sensors.push((name, zone.join("temp")));
+            sensors.push(Sensor {
+                name: unique(name, |n| sensors.iter().any(|s| *s.name == *n)),
+                file: zone.join("temp"),
+                limit: None,
+            });
         }
     }
     (!sensors.is_empty()).then(|| Chip {
         kind: Kind::Cpu,
         name: "CPU".into(),
         sensors,
-        limit: None,
         power: None,
         memory: 0,
         disturbed: false,
@@ -370,7 +374,9 @@ mod tests {
         };
         assert_eq!((cpu.sensors.len(), cpu.sensors[0].celsius), (1, 71.0));
         assert_eq!(gpu.watts, Some(203.0));
-        assert_eq!((drive.sensors.len(), drive.limit), (2, Some(84.85)));
+        assert_eq!(drive.sensors.len(), 2);
+        let speaker = drive.speaker().unwrap();
+        assert_eq!((speaker.celsius, speaker.limit), (41.85, Some(84.85)));
         assert_eq!(board.sensors.len(), 1, "one input is not connected");
         // The graphics card's fan stands still; the first header is empty.
         let fans: Vec<_> = s.fans.iter().map(|f| (&*f.name, f.rpm, f.speed)).collect();

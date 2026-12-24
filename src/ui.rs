@@ -921,10 +921,7 @@ fn draw_help(f: &mut Buffer, app: &App) {
     };
     if app.pane == Pane::Heat {
         let lines = vec![
-            item(
-                "Now",
-                "the hottest sensor of the part, read every 2 seconds",
-            ),
+            item("Now", "the sensor closest to its limit, or the hottest one"),
             item("Low, High", "since wut started, or since you pressed r"),
             item(
                 "Limit",

@@ -235,6 +235,7 @@ impl Thermometer {
                 Some(Spot {
                     name: name.clone(),
                     celsius,
+                    limit: None, // Apple does not say
                 })
             });
             let sensors: Vec<Spot> = spots.collect();
@@ -242,7 +243,6 @@ impl Thermometer {
                 kind: g.kind,
                 name: g.name.clone(),
                 sensors,
-                limit: None, // Apple does not say
                 watts: None,
             })
         });

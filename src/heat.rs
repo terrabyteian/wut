@@ -55,8 +55,9 @@ fn remember(past: &mut VecDeque<f64>, value: f64) {
 pub struct Part {
     pub kind: Kind,
     pub name: Arc<str>,
-    /// Of its hottest sensor, whichever that was at the time.
+    /// Of the sensor that speaks for it, whichever that was at the time.
     pub heat: Trace,
+    /// Of that same sensor.
     pub limit: Option<f64>,
     pub watts: Option<f64>,
     /// In the order the system lists them: sorted by heat they would never sit still.
@@ -231,6 +232,8 @@ impl Memory {
 
     pub fn take(&mut self, s: Sensors, at: Instant) -> Heat {
         let parts = s.parts.into_iter().filter_map(|p| {
+            let speaker = p.speaker()?;
+            let (celsius, limit) = (speaker.celsius, speaker.limit);
             let own = p.sensors.iter();
             let sensors: Vec<(Arc<str>, Trace)> = own
                 .map(|r| {
@@ -240,12 +243,11 @@ impl Memory {
                     )
                 })
                 .collect();
-            let hottest = sensors.iter().map(|(_, t)| t.now).reduce(f64::max)?;
             Some(Part {
                 kind: p.kind,
-                heat: self.trace(&p.name, None, hottest, at),
+                heat: self.trace(&p.name, None, celsius, at),
                 name: p.name,
-                limit: p.limit,
+                limit,
                 watts: p.watts,
                 sensors,
             })
@@ -280,12 +282,12 @@ pub mod tests {
         let spot = |(name, celsius): &(&str, f64)| Spot {
             name: (*name).into(),
             celsius: *celsius,
+            limit,
         };
         sys::Part {
             kind,
             name: name.into(),
             sensors: sensors.iter().map(spot).collect(),
-            limit,
             watts: None,
         }
     }
@@ -311,6 +313,35 @@ pub mod tests {
         assert_eq!((heat.now, heat.low, heat.high), (60.0, 50.0, 60.0));
         assert_eq!(heat.past, [50.0, 60.0]);
         assert_eq!((&*cpu.sensors[1].0, cpu.sensors[1].1.low), ("b", 40.0));
+    }
+
+    /// An AMD card's hot spot may get hotter than its edge.
+    #[test]
+    fn each_sensor_is_held_against_its_own_limit() {
+        let mut card = part(
+            Kind::Gpu,
+            "GPU",
+            None,
+            &[("edge", 70.0), ("junction", 98.0)],
+        );
+        card.sensors[0].limit = Some(100.0);
+        card.sensors[1].limit = Some(110.0);
+        let heat = |card: &sys::Part| {
+            let s = Sensors {
+                parts: vec![card.clone()],
+                ..Sensors::default()
+            };
+            Memory::default().take(s, Instant::now())
+        };
+        let h = heat(&card);
+        let gpu = h.gpu().unwrap();
+        assert_eq!((gpu.heat.now, gpu.limit), (98.0, Some(110.0)));
+        assert_eq!(texts(h.trouble(&[])), [""; 0]);
+        // A disk's extra sensors have no limit, and are often the hotter ones.
+        card.sensors[1].limit = None;
+        let h = heat(&card);
+        let gpu = h.gpu().unwrap();
+        assert_eq!((gpu.heat.now, gpu.limit), (70.0, Some(100.0)));
     }
 
     #[test]
@@ -357,7 +388,7 @@ pub mod tests {
         );
         assert_eq!(at(&mut m, 94.0).trouble(&[])[0].tone, Tone::Alarm);
         let mut unlimited = reading(&[("a", 100.0)]);
-        unlimited.parts[0].limit = None;
+        unlimited.parts[0].sensors[0].limit = None;
         let h = m.take(unlimited, Instant::now());
         assert!(h.trouble(&[]).is_empty());
         assert_eq!(texts(h.verdict(&[])), ["Hot", "hottest is CPU, 100°"]);

@@ -59,7 +59,8 @@ wut --once                 # one plain-text report, for scripts
 `t` swaps the list of apps for a list of parts: CPU, graphics card, drives,
 battery and whatever else the machine reports. Each has its temperature now, the
 lowest and highest since wut started, its limit, what it draws, and the last four
-minutes as a graph. `enter` shows every sensor of a part, `r` starts lowest and
+minutes as a graph. That is the sensor closest to its own limit, or where none has a
+limit, the hottest. `enter` shows every sensor of a part, `r` starts lowest and
 highest again. Fans are listed beside them, and so are the apps that keep the CPU
 busy, since that is usually why it is warm.
 
