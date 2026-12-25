@@ -41,6 +41,10 @@ hopping around. Weigh every change against that:
 - Text from outside (names, paths, arguments) goes through `identity::clean` before
   it is stored: anybody can put escape sequences in a name.
 - Every `unsafe` block has a `SAFETY:` comment. Clippy has no warnings.
+- `Shape` in `src/ui.rs` decides when the screen is narrow (under 80 columns) or tall
+  (more height than width); short screens go by their height. From 80×24 up, a screen
+  that is not tall is the ordinary one: do not change it for the sake of the others.
+  Look at 42×45 and 42×20 too, a phone without and with its keyboard.
 - Check a changed number against a second source: `getrusage` or `ps` for CPU,
   `iostat`, `netstat`, `/proc/meminfo`. `top` on macOS under-reads CPU.
 - From a Mac, `cargo zigbuild --target aarch64-unknown-linux-gnu` compiles the

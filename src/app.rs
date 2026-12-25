@@ -195,6 +195,10 @@ pub struct App {
     pub page: usize,
     pub paused: bool,
     pub help: bool,
+    /// Lines of the help above the screen, and how many there can be: the
+    /// second is written back by the last draw.
+    pub help_at: usize,
+    help_end: usize,
     pub confirm: Option<Confirm>,
     pub interval_ms: u64,
     notice: Option<(String, Instant)>,
@@ -221,6 +225,8 @@ impl App {
             page: 1,
             paused: false,
             help: false,
+            help_at: 0,
+            help_end: 0,
             confirm: None,
             interval_ms,
             notice: None,
@@ -389,6 +395,12 @@ impl App {
         self.keep_selection_visible();
     }
 
+    /// Called by the draw pass once it knows how much of the help fits.
+    pub fn set_help_end(&mut self, end: usize) {
+        self.help_end = end;
+        self.help_at = self.help_at.min(end);
+    }
+
     fn select(&mut self, i: usize) {
         if let Some(row) = self.rows.get(i.min(self.rows.len().saturating_sub(1))) {
             self.selected = Some(row.key.clone());
@@ -495,7 +507,17 @@ impl App {
             };
         }
         if self.help {
-            self.help = false;
+            // Any key closes it, but not the ones that reach the rest of it.
+            let by = match key.code {
+                _ if self.help_end == 0 => 0,
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::Up | KeyCode::Char('k') => -1,
+                KeyCode::PageDown => 8,
+                KeyCode::PageUp => -8,
+                _ => 0,
+            };
+            self.help = by != 0;
+            self.help_at = self.help_at.saturating_add_signed(by).min(self.help_end);
             return Action::None;
         }
         if self.typing {
@@ -531,6 +553,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.help = true;
+                self.help_at = 0;
                 return Action::None;
             }
             KeyCode::Char('+' | '=') => return self.change_interval(false),

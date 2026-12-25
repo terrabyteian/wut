@@ -39,6 +39,9 @@ wut --once                 # one plain-text report, for scripts
   Scripts are named after what they run (`node vite`, not `node`).
 - Memory and disk have their own rankings beside the CPU table (or below it
   in a narrow window), so there is no need to re-sort to see them.
+- It fits a phone held upright, or a small pane, from 30×6. Where there is height
+  but no width, details move to a second line; where there is neither, the names and
+  what they are ranked by stay longest. Select a row for the rest of it.
 - Rows below 1% CPU are idle and ordered by memory.
 
 | Key | |

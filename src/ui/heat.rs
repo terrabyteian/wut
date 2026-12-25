@@ -98,6 +98,20 @@ pub fn draw_pane(f: &mut Buffer, app: &mut App, mut table: Rect) {
             side.height -= fans;
         }
         draw_ranking(f, groups, side, Sort::Cpu);
+    } else if Shape::of(f.area).tall && table.height >= 20 {
+        let mut below = Rect {
+            height: table.height * 2 / 5 - 1,
+            ..table
+        };
+        table.height -= below.height + 1;
+        below.y = table.bottom() + 1;
+        if !heat.fans.is_empty() {
+            let height = (heat.fans.len() as u16 + 2).min(below.height / 2);
+            draw_fans(f, &heat.fans, Rect { height, ..below });
+            below.y += height;
+            below.height -= height;
+        }
+        draw_ranking(f, groups, below, Sort::Cpu);
     } else if table.height >= 8 {
         let width = table.width as usize;
         let mut lines = vec![summary(groups, width, Sort::Cpu)];
@@ -161,13 +175,24 @@ fn draw_parts(f: &mut Buffer, heat: &Heat, list: &mut HeatList, area: Rect) {
     };
     let rows = list.rows(heat);
     let mut room = area.height.saturating_sub(1) as usize;
+    // Whether there are second lines depends on the parts and not on what is
+    // open, so that opening one does not change the rest.
+    let shape = Shape::of(f.area);
+    let more =
+        ((shape.narrow || shape.tall) && !heat.parts.is_empty() && room > heat.parts.len() * 2 + 1)
+            .then(|| More::new(area.width as usize, &c, &heat.parts));
+    let mut y = 1;
+    if let Some(more) = &more {
+        room -= 1 + heat.parts.len();
+        put(&more.head(), row(1), f);
+        y = 2;
+    }
     if room > note.len() + 2 {
         room -= note.len() + usize::from(!note.is_empty() && !rows.is_empty());
     } else {
         note.clear();
     }
     list.set_page(room, heat);
-    let mut y = 1;
     for key in rows.iter().skip(list.scroll).take(room) {
         let Some(part) = heat.parts.iter().find(|p| p.name == key.0) else {
             continue;
@@ -186,6 +211,10 @@ fn draw_parts(f: &mut Buffer, heat: &Heat, list: &mut HeatList, area: Rect) {
         }
         put(&line, row(y), f);
         y += 1;
+        if let (Some(more), None) = (&more, &key.1) {
+            put(&more.row(part), row(y), f);
+            y += 1;
+        }
     }
     y += u16::from(!rows.is_empty());
     for text in note {
@@ -194,21 +223,90 @@ fn draw_parts(f: &mut Buffer, heat: &Heat, list: &mut HeatList, area: Rect) {
     }
 }
 
-/// Breaks between words. For our own sentences, which have no wide characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split(' ') {
-        let line = lines.last_mut().expect("starts with one");
-        if !line.is_empty() && columns(line) + 1 + columns(word) > width {
-            lines.push(word.into());
+/// What `layout` had no column for, on a second line under each part.
+struct More {
+    range: bool,
+    limit: bool,
+    power: bool,
+    past: usize,
+}
+
+const INDENT: usize = 2;
+const RANGE: usize = 9;
+
+impl More {
+    fn new(width: usize, c: &Columns, parts: &[Part]) -> Self {
+        let mut left = width.saturating_sub(INDENT);
+        let mut take = |wanted: bool, room: usize| {
+            let fits = wanted && left >= room;
+            left -= if fits { room } else { 0 };
+            fits
+        };
+        let range = take(c.range == 0, RANGE);
+        let limit = take(c.limit == 0 && parts.iter().any(|p| p.limit.is_some()), NOW);
+        let power = take(
+            c.power == 0 && parts.iter().any(|p| p.watts.is_some()),
+            NOW + 1,
+        );
+        let past = if c.past == 0 && left >= GAP + 8 {
+            left
         } else {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
+            0
+        };
+        More {
+            range,
+            limit,
+            power,
+            past,
         }
     }
-    lines
+
+    fn head(&self) -> Line<'static> {
+        let mut text = " ".repeat(INDENT);
+        if self.range {
+            text += &format!("{:<RANGE$}", "Low–High");
+        }
+        if self.limit {
+            text += &format!("{:>NOW$}", "Limit");
+        }
+        if self.power {
+            text += &format!("{:>w$}", "Power", w = NOW + 1);
+        }
+        if let Some(room) = self.past.checked_sub(GAP) {
+            let title = ["Last 4 minutes", "Last 4 min"];
+            let title = title.into_iter().find(|t| t.len() <= room);
+            text += &format!("  {}", title.unwrap_or("Past"));
+        }
+        Line::styled(text, dim())
+    }
+
+    fn row(&self, p: &Part) -> Line<'static> {
+        let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+        if self.range {
+            let low = format!("{}–", degrees(p.heat.low));
+            let high = fit(&degrees(p.heat.high), RANGE - columns(&low));
+            spans.push(Span::styled(low, dim()));
+            spans.push(match load_color(p.strain(p.heat.high)) {
+                Color::Green => Span::raw(high),
+                color => Span::from(high).fg(color),
+            });
+        }
+        if self.limit {
+            let limit = p.limit.map_or("–".into(), degrees);
+            spans.push(Span::styled(format!("{limit:>NOW$}"), dim()));
+        }
+        if self.power {
+            let power = p.watts.map_or("–".into(), watts);
+            let style = if p.watts.is_none() {
+                dim()
+            } else {
+                Style::new()
+            };
+            spans.push(Span::styled(format!("{power:>w$}", w = NOW + 1), style));
+        }
+        past(&mut spans, p, &p.heat, self.past);
+        Line::from(spans)
+    }
 }
 
 fn part_row(p: &Part, open: bool, c: &Columns) -> Line<'static> {
@@ -248,7 +346,7 @@ fn part_row(p: &Part, open: bool, c: &Columns) -> Line<'static> {
         let power = p.watts.map_or("–".into(), watts);
         spans.push(Span::styled(format!("{power:>w$}", w = c.power), style));
     }
-    past(&mut spans, p, &p.heat, c);
+    past(&mut spans, p, &p.heat, c.past);
     Line::from(spans)
 }
 
@@ -259,7 +357,7 @@ fn sensor_row(p: &Part, name: &str, trace: &Trace, c: &Columns) -> Line<'static>
     let mut spans = vec![Span::styled(text, style)];
     figures(&mut spans, p, trace, c);
     spans.push(Span::raw(" ".repeat(c.limit + c.power)));
-    past(&mut spans, p, trace, c);
+    past(&mut spans, p, trace, c.past);
     Line::from(spans)
 }
 
@@ -284,8 +382,8 @@ fn figures(spans: &mut Vec<Span<'static>>, p: &Part, t: &Trace, c: &Columns) {
     }
 }
 
-fn past(spans: &mut Vec<Span<'static>>, p: &Part, t: &Trace, c: &Columns) {
-    let Some(room) = c.past.checked_sub(GAP).filter(|r| *r > 0) else {
+fn past(spans: &mut Vec<Span<'static>>, p: &Part, t: &Trace, room: usize) {
+    let Some(room) = room.checked_sub(GAP).filter(|r| *r > 0) else {
         return;
     };
     spans.push(Span::raw(" ".repeat(GAP)));
@@ -421,8 +519,10 @@ mod tests {
 
     #[test]
     fn draws_at_every_size_in_every_state() {
-        for w in [0, 1, 40, 45, 60, 72, 80, 100, 119, 120, 150, 185, 300] {
-            for h in [0, 7, 8, 9, 10, 12, 18, 24, 56] {
+        for w in [
+            0, 1, 30, 36, 40, 45, 60, 72, 80, 100, 119, 120, 150, 185, 300,
+        ] {
+            for h in [0, 6, 7, 8, 9, 10, 12, 18, 24, 32, 45, 56] {
                 let mut a = hot();
                 screen(&mut a, w, h);
                 press(&mut a, KeyCode::End);
@@ -454,6 +554,23 @@ mod tests {
             "t usage",
         ] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn a_tall_screen_has_a_second_line_for_what_has_no_column() {
+        let mut a = hot();
+        let s = screen(&mut a, 42, 45);
+        let at = s.iter().position(|l| l.contains("GPU GeForce")).unwrap();
+        for want in ["61°–61°", "90°", "312 W", "▅▅▅"] {
+            assert!(s[at + 1].contains(want), "no {want:?} in\n{}", s.join("\n"));
+        }
+        // Opening a part lists its sensors below that line, whole or not at all.
+        press(&mut a, KeyCode::End);
+        press(&mut a, KeyCode::Enter);
+        let s = screen(&mut a, 42, 45).join("\n");
+        for want in ["composite", "controller", "312 W", "1510 rpm", "Most CPU"] {
+            assert!(s.contains(want), "no {want:?} in\n{s}");
         }
     }
 
@@ -491,6 +608,6 @@ mod tests {
     #[test]
     fn sentences_are_broken_between_words() {
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap("incomprehensible", 7), ["incomprehensible"]);
+        assert_eq!(wrap("incomprehensible", 7), ["incompr", "ehensib", "le"]);
     }
 }
