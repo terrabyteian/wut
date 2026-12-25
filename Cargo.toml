@@ -1,6 +1,6 @@
 [package]
 name = "wut"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "What is my machine doing, and who is responsible? A process monitor you can read at a glance"
 repository = "https://github.com/terrabyteian/wut"
