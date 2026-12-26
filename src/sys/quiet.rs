@@ -11,14 +11,14 @@
 //! A value that was not read again is passed on as such: taking it for a new
 //! reading would squeeze what is found later into too short a time.
 
-use crate::fast::{Nanos, MS, SEC};
+use crate::fast::{Nanos, MS};
 
 /// Long enough that the last readings before it are all the same, over the
 /// longest window that `model` takes a rate over (2 s).
 const QUIET_AFTER: Nanos = 2500 * MS;
-const SWEEP_EVERY: Nanos = SEC;
+const SWEEP_EVERY: Nanos = 500 * MS;
 /// With CPU time unaccounted for.
-const SWEEP_SOONER: Nanos = 500 * MS;
+const SWEEP_SOONER: Nanos = 250 * MS;
 const UNACCOUNTED: Nanos = 100 * MS;
 /// A little slack, or a sample arriving 1 ms early would skip one more.
 const SLACK: Nanos = 20 * MS;
@@ -119,11 +119,13 @@ impl Quiet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fast::SEC;
 
-    /// Reads one counter every 250 ms and returns when it was really read.
-    fn reads(samples: u64, value: fn(u64) -> u64, busy: fn(u64) -> u64) -> Vec<u64> {
+    /// Samples one counter every `step` ms for 5 s, and returns when it was really read
+    /// from 2.5 s on, which is when a counter that has not moved becomes a quiet one.
+    fn reads(step: u64, value: fn(u64) -> u64, busy: fn(u64) -> u64) -> Vec<u64> {
         let (mut quiet, mut slot, mut out) = (Quiet::default(), None, Vec::new());
-        for ms in (0..samples).map(|i| i * 250) {
+        for ms in (0..=5000).step_by(step as usize) {
             quiet.begin(SEC * 3600 + ms * MS, busy(ms) * MS);
             let got = quiet.read(
                 &mut slot,
@@ -135,29 +137,30 @@ mod tests {
             );
             assert!(got.is_some());
         }
-        out
+        let before = out.iter().filter(|ms| **ms < 2500).count() as u64;
+        assert_eq!(before, 2500 / step, "watched closely at first");
+        out.split_off(before as usize)
     }
 
     #[test]
     fn quiet_counters_are_read_less_often_until_they_move() {
-        // Watched closely for two and a half seconds, then once a second.
-        let all = reads(21, |_| 5, |_| 0);
-        assert_eq!(all[..10], (0..10).map(|i| i * 250).collect::<Vec<_>>());
-        assert_eq!(all[10..], [3000, 4000, 5000]);
+        let idle = reads(250, |_| 5, |_| 0);
+        assert_eq!(idle, [2500, 3000, 3500, 4000, 4500, 5000]);
         // It moves at 3.5 s: noticed by the next sweep, then followed again.
-        let moved = reads(21, |ms| ms.max(3500), |_| 0);
-        assert_eq!(moved[10..], [3000, 4000, 4250, 4500, 4750, 5000]);
+        let moved = reads(250, |ms| ms.max(3500), |_| 0);
+        assert_eq!(moved, [2500, 3000, 3500, 4000, 4250, 4500, 4750, 5000]);
     }
 
     #[test]
     fn unexplained_cpu_time_brings_a_sweep_sooner() {
-        // One core is busy from 3 s on, and nothing under watch explains it.
-        let busy = |ms: u64| ms.saturating_sub(3000);
-        assert_eq!(reads(19, |_| 5, busy)[10..], [3000, 3500, 4000, 4500]);
+        // Two cores are busy from 4 s on, and nothing under watch explains it.
+        let busy = |ms: u64| 2 * ms.saturating_sub(4000);
+        let sooner = [2500, 3000, 3500, 4000, 4250, 4500, 4750, 5000];
+        assert_eq!(reads(50, |_| 5, busy), sooner);
         // The same, but it is the watched process that keeps the core busy.
         let (mut quiet, mut hot, mut idle) = (Quiet::default(), None, None);
         let mut sweeps = Vec::new();
-        for ms in (0..40).map(|i| i * 250) {
+        for ms in (0..100).map(|i| i * 50) {
             quiet.begin(SEC * 3600 + ms * MS, ms * MS);
             quiet.read(&mut hot, |v| *v, || Some(ms * MS));
             let mut asked = false;
@@ -173,6 +176,6 @@ mod tests {
                 sweeps.push(ms);
             }
         }
-        assert_eq!(sweeps, [3000, 4000, 5000, 6000, 7000, 8000, 9000]);
+        assert_eq!(sweeps, [3000, 3500, 4000, 4500]);
     }
 }

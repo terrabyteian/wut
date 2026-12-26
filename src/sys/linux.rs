@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
+use super::drm::{Drm, Opened};
 use super::nvml::Nvml;
 use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
@@ -33,6 +34,9 @@ struct Known {
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
     usage: Option<Reading<Usage>>,
+    cards: Opened,
+    /// What the cards have done for it since we first saw it.
+    gpu_ns: u64,
     seen: u64,
 }
 
@@ -45,6 +49,9 @@ pub struct Collector {
     drives: Map<String, bool>,
     links: Map<String, bool>,
     nvidia: Option<Nvml>,
+    /// Whether that one says whom it works for.
+    nvidia_tells: bool,
+    drm: Drm,
     /// The graphics card that publishes its load, if any.
     gpu: Option<PathBuf>,
     generation: u64,
@@ -56,6 +63,7 @@ pub struct Collector {
 impl Collector {
     pub fn new() -> Result<Self> {
         fs::metadata("/proc/stat").context("wut needs /proc")?;
+        let mut nvidia = Nvml::open();
         Ok(Collector {
             // SAFETY: sysconf has no preconditions.
             page: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64,
@@ -70,7 +78,9 @@ impl Collector {
                 // Not the one inside the processor, if there is another.
                 .min_by_key(|(memory, _)| std::cmp::Reverse(*memory))
                 .map(|(_, device)| device),
-            nvidia: Nvml::open(),
+            nvidia_tells: nvidia.as_mut().is_some_and(|n| n.work(|_, _| {})),
+            nvidia,
+            drm: Drm::open(Path::new("/sys")),
             generation: 0,
             clock: Clock::start(),
             quiet: Quiet::default(),
@@ -90,6 +100,7 @@ impl Collector {
             // time without an owner says nothing about short-lived processes.
             sees_everything: namespace.as_os_str() == INITIAL_PID_NAMESPACE
                 && Path::new("/proc/1/stat").exists(),
+            tells_gpu_use: self.nvidia_tells || self.drm.tells,
         }
     }
 
@@ -113,6 +124,8 @@ impl Collector {
                 Some(card) => card.gpu(),
                 None => self.gpu.as_deref().and_then(gpu),
             },
+            // Only root would see all of it, and the drivers' figures are good.
+            gpu_ns: None,
             space: space(),
         };
         self.files = files;
@@ -127,6 +140,12 @@ impl Collector {
         self.generation += 1;
         let mut all = std::mem::take(&mut self.known);
         let mut out = Vec::with_capacity(all.len() + 16);
+        let mut drm = std::mem::take(&mut self.drm);
+        drm.begin();
+        let mut nvidia: Map<i32, u64> = Map::default();
+        if let Some(cards) = self.nvidia.as_mut().filter(|_| self.nvidia_tells) {
+            cards.work(|pid, ns| *nvidia.entry(pid).or_default() += ns);
+        }
         for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
             let name = entry.file_name();
             let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
@@ -143,16 +162,30 @@ impl Collector {
                 continue;
             };
             known.seen = self.generation;
+            let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
+            if drm.tells {
+                known.gpu_ns += drm.work(pid, &mut known.cards, files, usage.cpu_ns, now);
+            }
+            known.gpu_ns += nvidia.get(&pid).copied().unwrap_or(0);
+            let told = if drm.tells {
+                // If its files are not ours to see, there can still be a card that
+                // has named it.
+                known.cards.told || known.gpu_ns > 0
+            } else {
+                self.nvidia_tells
+            };
             out.push(RawProc {
                 key: known.key,
                 identity: known.identity.clone(),
                 usage: Some(usage),
-                fresh: known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r)),
+                fresh,
                 service_disk: None,
+                gpu_ns: told.then_some(known.gpu_ns),
             });
         }
         all.retain(|_, k| k.seen == self.generation);
         self.known = all;
+        self.drm = drm;
         self.quiet = quiet;
         Ok(out)
     }
@@ -201,6 +234,8 @@ impl Collector {
                         read_at: now,
                         confirmed: false,
                         usage: None,
+                        cards: Opened::default(),
+                        gpu_ns: 0,
                         seen: 0,
                     };
                     let slot = all.entry(pid).insert_entry(known);
@@ -326,7 +361,7 @@ impl Collector {
 /// what `fs::read_to_string` does to find out how much there is to read: /proc
 /// does not say, and the questions cost as much as the answer.
 #[derive(Default)]
-struct Files {
+pub(super) struct Files {
     path: String,
     buf: Vec<u8>,
     stat: Vec<u8>,
@@ -338,7 +373,12 @@ impl Files {
         std::str::from_utf8(slurp(path, &mut self.buf)?).ok()
     }
 
-    fn read_of<'a>(&mut self, pid: i32, name: &str, buf: &'a mut Vec<u8>) -> Option<&'a str> {
+    pub(super) fn read_of<'a>(
+        &mut self,
+        pid: i32,
+        name: &str,
+        buf: &'a mut Vec<u8>,
+    ) -> Option<&'a str> {
         std::str::from_utf8(self.bytes_of(pid, name, buf)?).ok()
     }
 

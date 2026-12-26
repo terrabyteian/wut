@@ -81,6 +81,7 @@ struct Tracked {
     identity: Arc<Identity>,
     cpu: Series<u64>,
     disk: Series<Flow>,
+    gpu: Series<u64>,
     memory: Option<u64>,
     /// Its counters could be read in the last sample it was in.
     known: bool,
@@ -138,6 +139,12 @@ impl Tracked {
         Some(last.saturating_sub(base) as f64 / 1e9 / secs)
     }
 
+    /// The share of the time that a GPU worked for it.
+    fn gpu_share(&self, now: Nanos, watching_since: Nanos) -> Option<f64> {
+        let (last, base, secs) = self.span(&self.gpu, now, watching_since, WINDOW)?;
+        Some(last.saturating_sub(base) as f64 / 1e9 / secs)
+    }
+
     /// Bytes per second, read plus written.
     fn disk_rate(&self, now: Nanos, watching_since: Nanos) -> Option<f64> {
         let (last, base, secs) = self.span(&self.disk, now, watching_since, WINDOW)?;
@@ -155,6 +162,8 @@ pub struct Proc {
     pub cpu: Option<f64>,
     /// The CPU figure is what is left over, not a measurement.
     pub estimated: bool,
+    /// 1.0 is a GPU that works for nobody else, and never rests.
+    pub gpu: Option<f64>,
     pub memory: Option<u64>,
     /// Bytes per second, read plus written.
     pub disk: Option<f64>,
@@ -229,7 +238,7 @@ pub struct Remark {
     pub text: String,
 }
 
-/// CPU, memory and disk summed over one app or program.
+/// CPU, GPU, memory and disk summed over one app or program.
 #[derive(Clone)]
 pub struct Group {
     pub name: Arc<str>,
@@ -237,6 +246,7 @@ pub struct Group {
     pub members: Vec<u32>,
     pub alive: usize,
     pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
     pub memory: Option<u64>,
     pub disk: Option<f64>,
 }
@@ -261,6 +271,7 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
                 members: Vec::new(),
                 alive: 0,
                 cpu: None,
+                gpu: None,
                 memory: None,
                 disk: None,
             });
@@ -270,6 +281,7 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
         g.members.push(at as u32);
         g.alive += usize::from(!p.exited);
         g.cpu = add(g.cpu, p.cpu);
+        g.gpu = add(g.gpu, p.gpu);
         g.memory = add(g.memory, p.memory);
         g.disk = add(g.disk, p.disk);
     }
@@ -294,6 +306,7 @@ pub struct Model {
     disk: Series<Flow>,
     net: Series<Flow>,
     gpu: VecDeque<(Nanos, Gpu)>,
+    gpu_work: Series<u64>,
     own: Series<u64>,
     history: History,
     history_at: Option<Nanos>,
@@ -323,6 +336,7 @@ impl Model {
             disk: Series::new(),
             net: Series::new(),
             gpu: VecDeque::new(),
+            gpu_work: Series::new(),
             own: Series::new(),
             history: History::default(),
             history_at: None,
@@ -403,6 +417,14 @@ impl Model {
         while self.gpu.front().is_some_and(|(t, _)| now - *t >= WINDOW) {
             self.gpu.pop_front();
         }
+        if let Some(ns) = s.gpu_ns {
+            self.gpu_work.push(now, ns, WINDOW);
+        }
+        // Over the same time as for each process, so that those add up to this.
+        let gpu_work = self.gpu_work.last().and_then(|(t1, b)| {
+            let (t0, a) = self.gpu_work.base(t1, WINDOW)?;
+            (t1 > t0).then(|| ((b - a) as f64 / 1e9 / seconds(t1 - t0)).min(1.0))
+        });
         self.own.push(now, own_cpu_ns, OWN_WINDOW);
 
         let mut procs = self.procs(now, first);
@@ -413,7 +435,9 @@ impl Model {
             memory: s.memory,
             load: s.load,
             gpu: self.gpu.back().map(|(_, latest)| Gpu {
-                busy: self.gpu.iter().map(|(_, g)| g.busy).sum::<f64>() / self.gpu.len() as f64,
+                busy: gpu_work.unwrap_or_else(|| {
+                    self.gpu.iter().map(|(_, g)| g.busy).sum::<f64>() / self.gpu.len() as f64
+                }),
                 memory: latest.memory,
                 memory_total: latest.memory_total,
             }),
@@ -445,6 +469,7 @@ impl Model {
                 identity: p.identity.clone(),
                 cpu: Series::new(),
                 disk: Series::new(),
+                gpu: Series::new(),
                 memory: None,
                 known: false,
                 born_after: self.previous,
@@ -472,6 +497,14 @@ impl Model {
                 }
                 t.memory = Some(u.footprint);
             }
+            if let Some(ns) = p.gpu_ns {
+                if let (None, Some(birth)) = (t.gpu.last(), t.born_after) {
+                    t.gpu.push(birth, 0, WINDOW);
+                }
+                t.gpu.push(now, ns, WINDOW);
+            } else {
+                t.gpu = Series::new();
+            }
         }
         // What a process did right before exiting still happened. Without this,
         // a build made of short-lived compilers looks idle.
@@ -490,7 +523,9 @@ impl Model {
                 } else {
                     (None, None)
                 };
-                if t.exited && cpu.unwrap_or(0.0) < 0.001 && disk.unwrap_or(0.0) < 1000.0 {
+                let gpu = t.gpu_share(now, first);
+                let used = |share: Option<f64>| share.unwrap_or(0.0) >= 0.001;
+                if t.exited && !used(cpu) && !used(gpu) && disk.unwrap_or(0.0) < 1000.0 {
                     return None;
                 }
                 Some(Proc {
@@ -498,6 +533,7 @@ impl Model {
                     identity: t.identity.clone(),
                     cpu,
                     estimated: false,
+                    gpu,
                     memory: t.memory.filter(|_| t.known && !t.exited),
                     disk,
                     exited: t.exited,
@@ -527,6 +563,7 @@ impl Model {
                 identity: self.unseen.clone(),
                 cpu: Some(unseen),
                 estimated: true,
+                gpu: None,
                 memory: None,
                 disk: None,
                 exited: false,
@@ -680,6 +717,7 @@ mod tests {
             }),
             fresh: cpu_ms.is_some(),
             service_disk: None,
+            gpu_ns: None,
         }
     }
 
@@ -702,6 +740,7 @@ mod tests {
             disk: None,
             net: None,
             gpu: None,
+            gpu_ns: None,
             space: None,
             procs,
         }
@@ -878,6 +917,56 @@ mod tests {
         assert_eq!(step(6, true, Some(9_900_250)), Some(1000.0));
     }
 
+    #[test]
+    fn gpu_use_is_a_share_of_the_time_and_unknown_is_not_zero() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        // `ms`: what a GPU has worked for it, if that is known.
+        let mut at = |i: u64, pid: i32, ms: Option<u64>| {
+            let mut p = raw(pid, "game", Some(0));
+            p.gpu_ns = ms.map(|ms| ms * MS);
+            let v = m.sample(sample(t0 + TICK * i as u32, 250 * i, 0, vec![p]), 0);
+            assert_eq!(v.groups[0].gpu, v.procs[0].gpu);
+            v.procs[0].gpu
+        };
+        assert_eq!(at(0, 1, Some(0)), None); // nothing to compare with
+        for i in 1..5 {
+            close(at(i, 1, Some(0)), 0.0);
+        }
+        // It starts to work half of the time.
+        close(at(5, 1, Some(125)), 0.125);
+        for i in 6..8 {
+            at(i, 1, Some(125 * (i - 4)));
+        }
+        close(at(8, 1, Some(500)), 0.5);
+        assert_eq!(at(9, 1, None), None);
+        assert_eq!(at(10, 1, None), None);
+        // A new process: 100 ms of work since it appeared, over a second.
+        close(at(11, 2, Some(100)), 0.1);
+    }
+
+    /// The driver's own figure is spoiled by whoever else reads it.
+    #[test]
+    fn what_the_apps_use_of_the_gpu_adds_up_to_the_whole() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        for i in 0..12u64 {
+            // At an uneven pace, as in real life.
+            let ms = 250 * i + i % 3 * 40;
+            let procs = [(1, ms / 2), (2, ms / 5)].map(|(pid, worked)| {
+                let mut p = raw(pid, "a", Some(0));
+                p.gpu_ns = Some(worked * MS);
+                p
+            });
+            let mut s = sample(t0 + Duration::from_millis(ms), ms, 0, procs.into());
+            s.gpu_ns = Some((ms / 2 + ms / 5) * MS);
+            s.gpu = Some(Gpu::default()); // "0%"
+            let v = m.sample(s, 0);
+            if i > 0 {
+                close(v.gpu.map(|g| g.busy), 0.7);
+                close(v.groups[0].gpu, v.gpu.unwrap().busy);
+            }
+        }
+    }
+
     /// A build is hundreds of compilers that each live for a moment.
     #[test]
     fn work_done_by_processes_that_came_and_went_is_counted() {
@@ -940,6 +1029,7 @@ mod tests {
             identity: id(n),
             cpu: Some(cpu),
             estimated: false,
+            gpu: None,
             memory: Some(memory),
             disk: None,
             exited: false,

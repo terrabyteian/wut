@@ -14,14 +14,16 @@ hopping around. Weigh every change against that:
   code and `–` on screen, never 0. Estimates are marked `~`.
 - **Alone.** wut starts no other program and asks for no privileges.
 - **Cheap.** A monitor must not be what it reports. It shows its own CPU use in
-  the title line; look at it before and after a change to the collector.
+  the title line; look at it before and after a change to the collector. A slight
+  rise is fine where it makes a number more accurate.
 
 ## Layout
 
 - `src/sys/`: the only platform code. `mod.rs` has the types a collector must
   supply; `macos.rs` (with `iokit.rs`, `coalition.rs`, `ledger.rs`) and
   `linux.rs` supply them. A `Thermometer` (`smc.rs`; `hwmon.rs` with `nvml.rs`) reads the sensors
-  on a thread of its own; `unix.rs` is what both do the same way, and `quiet.rs`
+  on a thread of its own; `drm.rs` and `nvml.rs` say whom a graphics card works for on
+  Linux, `iokit.rs` on macOS; `unix.rs` is what both do the same way, and `quiet.rs`
   decides which idle processes can go unread. Wording that differs between
   systems is in `sys::WORDS`.
 - `src/args.rs`: the command line, by hand: a library for three flags was a third of
@@ -46,7 +48,9 @@ hopping around. Weigh every change against that:
   that is not tall is the ordinary one: do not change it for the sake of the others.
   Look at 42×45 and 42×20 too, a phone without and with its keyboard.
 - Check a changed number against a second source: `getrusage` or `ps` for CPU,
-  `iostat`, `netstat`, `/proc/meminfo`. `top` on macOS under-reads CPU.
+  `iostat`, `netstat`, `/proc/meminfo`. `top` on macOS under-reads CPU. For the GPU on
+  macOS, `ioreg -r -c AGXDeviceUserClient -l`; Metal's own timings include waiting, and
+  the driver's `Device Utilization %` starts over whenever anybody reads it.
 - From a Mac, `cargo zigbuild --target aarch64-unknown-linux-gnu` compiles the
   Linux side. CI tests all three targets.
 - User-visible changes go in `README.md` and in the docs site,

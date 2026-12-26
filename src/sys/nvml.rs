@@ -6,6 +6,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::{Fan, Gpu, Kind, Part, Spot};
 use crate::identity::clean;
@@ -16,10 +17,15 @@ type Status = c_int;
 type GetNumber = unsafe extern "C" fn(Device, *mut c_uint) -> Status;
 type GetOneOf = unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> Status;
 type GetUtilization = unsafe extern "C" fn(Device, *mut Utilization) -> Status;
+type GetProcesses = unsafe extern "C" fn(Device, *mut ProcessUse, *mut c_uint, u64) -> Status;
 type GetMemory = unsafe extern "C" fn(Device, *mut MemoryInfo) -> Status;
 
 const CORE: c_uint = 0; // NVML_TEMPERATURE_GPU
 const SLOWS_DOWN_AT: c_uint = 1; // NVML_TEMPERATURE_THRESHOLD_SLOWDOWN
+const NOT_FOUND: Status = 6; // no process used it lately
+const BUFFER_TOO_SMALL: Status = 7;
+/// The longest that a card takes from one of its own samples to the next.
+const SAMPLE: Duration = Duration::from_secs(1);
 const NVIDIA: &str = "0x10de";
 
 #[repr(C)]
@@ -37,10 +43,70 @@ struct MemoryInfo {
     used: u64,
 }
 
+/// `nvmlProcessUtilizationSample_t`: percentages of a card's last sample period.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessUse {
+    pid: c_uint,
+    /// Microseconds.
+    at: u64,
+    core: c_uint,
+    memory: c_uint,
+    encoder: c_uint,
+    decoder: c_uint,
+}
+
+/// Whom a card works for. It says how busy it is with each process, not for how long
+/// it has been, so that is added up here.
+#[derive(Default)]
+struct Clients {
+    /// 0.0..=1.0 of the card, by pid.
+    shares: Vec<(i32, f64)>,
+    /// The time of the newest sample, by the card's own account.
+    newest: u64,
+    heard_at: Option<Instant>,
+    read_at: Option<Instant>,
+}
+
+impl Clients {
+    fn hear(&mut self, samples: &[ProcessUse], now: Instant) {
+        let news = || samples.iter().filter(|s| s.at > self.newest);
+        if let Some(newest) = news().map(|s| s.at).max() {
+            let mut shares: Vec<(i32, f64)> = Vec::new();
+            for s in news() {
+                let latest = samples.iter().filter(|o| o.pid == s.pid).map(|o| o.at);
+                // Parts that work side by side: the busiest one says how busy it was.
+                let share = s.core.max(s.encoder).max(s.decoder);
+                if latest.max() == Some(s.at) && share <= 100 {
+                    shares.push((s.pid as i32, f64::from(share) / 100.0));
+                }
+            }
+            (self.shares, self.newest, self.heard_at) = (shares, newest, Some(now));
+        } else if self.heard_at.is_none_or(|t| now - t > SAMPLE) {
+            self.shares.clear(); // it has nothing to do any more
+        }
+    }
+
+    /// Pids, and for how many nanoseconds the card worked for them since the last time.
+    fn work(&mut self, now: Instant) -> impl Iterator<Item = (i32, u64)> + '_ {
+        let since = self
+            .read_at
+            .replace(now)
+            .map_or(Duration::ZERO, |t| now - t);
+        let ns = since.as_nanos() as f64;
+        self.shares
+            .iter()
+            .map(move |(pid, s)| (*pid, (s * ns) as u64))
+    }
+}
+
 /// The functions keep the names they have in nvml.h.
 pub struct Nvml {
     cards: Vec<Card>,
     utilization: GetUtilization,
+    /// Missing in old drivers, and not for every card.
+    processes: Option<GetProcesses>,
+    samples: Vec<ProcessUse>,
     memory: GetMemory,
     temperature: GetOneOf,
     power: GetNumber,
@@ -56,6 +122,7 @@ struct Card {
     name: Arc<str>,
     fan: Arc<str>,
     limit: Option<f64>,
+    clients: Clients,
 }
 
 /// A number that a function writes, if it says that it did.
@@ -117,6 +184,9 @@ impl Nvml {
                 utilization: transmute::<*mut c_void, GetUtilization>(find(
                     c"nvmlDeviceGetUtilizationRates",
                 )?),
+                processes: find(c"nvmlDeviceGetProcessUtilization")
+                    .map(|f| transmute::<*mut c_void, GetProcesses>(f)),
+                samples: vec![ProcessUse::default(); 64],
                 memory: transmute::<*mut c_void, GetMemory>(find(c"nvmlDeviceGetMemoryInfo")?),
                 temperature: transmute::<*mut c_void, GetOneOf>(find(c"nvmlDeviceGetTemperature")?),
                 power: transmute::<*mut c_void, GetNumber>(find(c"nvmlDeviceGetPowerUsage")?),
@@ -150,10 +220,45 @@ impl Nvml {
                     },
                     name: name.into(),
                     limit: ask(|n| threshold(device, SLOWS_DOWN_AT, n)).filter(|l| *l > 0.0),
+                    clients: Clients::default(),
                 });
             }
             (!nvml.cards.is_empty()).then_some(nvml)
         }
+    }
+
+    /// Hands `add` pids, and for how many nanoseconds a card has worked for them since
+    /// the last time. Returns whether any card tells.
+    pub fn work(&mut self, mut add: impl FnMut(i32, u64)) -> bool {
+        let Some(ask) = self.processes else {
+            return false;
+        };
+        let mut told = false;
+        for card in &mut self.cards {
+            let mut count;
+            let status = loop {
+                count = self.samples.len() as c_uint;
+                let (to, newest) = (self.samples.as_mut_ptr(), card.clients.newest);
+                // SAFETY: a device the library gave us, and room for `count` structs
+                // of the declared layout.
+                let status = unsafe { ask(card.device, to, &mut count, newest) };
+                if status != BUFFER_TOO_SMALL || self.samples.len() >= 4096 {
+                    break status;
+                }
+                let room = self.samples.len() * 2;
+                self.samples.resize(room, ProcessUse::default());
+            };
+            let samples = match status {
+                0 => &self.samples[..(count as usize).min(self.samples.len())],
+                NOT_FOUND => &[],
+                _ => continue,
+            };
+            told = true;
+            let now = Instant::now();
+            card.clients.hear(samples, now);
+            card.clients.work(now).for_each(|(pid, ns)| add(pid, ns));
+        }
+        told
     }
 
     /// How busy the first card is.
@@ -212,6 +317,39 @@ mod tests {
     #[test]
     fn a_machine_without_the_library_has_no_such_card() {
         assert!(Nvml::load(c"libwut-has-no-such-library.so").is_none());
+    }
+
+    #[test]
+    fn shares_of_a_card_add_up_to_time() {
+        let used = |pid, at, core, encoder| ProcessUse {
+            pid,
+            at,
+            core,
+            encoder,
+            ..ProcessUse::default()
+        };
+        let (mut c, start) = (Clients::default(), Instant::now());
+        let mut at = |ms: u64, samples: &[ProcessUse]| {
+            let now = start + Duration::from_millis(ms);
+            c.hear(samples, now);
+            let work = c
+                .work(now)
+                .map(|(pid, ns)| (pid, (ns + 500_000) / 1_000_000));
+            work.collect::<Vec<_>>()
+        };
+        assert_eq!(at(0, &[used(5, 10, 50, 0)]), [(5, 0)]);
+        // Nothing new yet, so it is taken to go on. That can be the old sample again.
+        assert_eq!(at(200, &[]), [(5, 100)]);
+        assert_eq!(at(400, &[used(5, 10, 50, 0)]), [(5, 100)]);
+        // Of two, the later one; one that is not a percentage is none.
+        let new = [
+            used(5, 20, 90, 0),
+            used(5, 30, 10, 40),
+            used(6, 30, 4000, 0),
+        ];
+        assert_eq!(at(600, &new), [(5, 80)]);
+        assert_eq!(at(1600, &[]), [(5, 400)]);
+        assert_eq!(at(1700, &[]), []);
     }
 
     #[test]

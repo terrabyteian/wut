@@ -91,6 +91,8 @@ struct Known {
     /// The UUID of its executable, which comes with its usage.
     image: Option<u128>,
     coalition: Option<u64>,
+    /// What a GPU has done for it since we first saw it.
+    gpu_ns: u64,
     seen: u64,
 }
 
@@ -107,6 +109,7 @@ impl Known {
             image: None,
             seen: 0,
             coalition: coalitions.of(entry.key.pid),
+            gpu_ns: 0,
         }
     }
 }
@@ -117,6 +120,9 @@ pub struct Collector {
     page: u64,
     total_memory: u64,
     registry: Registry,
+    tells_gpu_use: bool,
+    /// What the GPU has done for everybody since we started.
+    gpu_ns: u64,
     coalitions: Coalitions,
     ledgers: Option<Ledgers>,
     scanned_at: Instant,
@@ -157,13 +163,18 @@ impl Collector {
             )
         };
         ensure!(tb[1] != 0, "the kernel reported no timebase");
+        let mut registry = Registry::new();
+        // What was done before now is nobody's news.
+        let tells_gpu_use = registry.gpu_work(|_, _| {});
         Ok(Collector {
             host_port,
             timebase: (tb[0].into(), tb[1].into()),
             // SAFETY: sysconf has no preconditions.
             page: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64,
             total_memory,
-            registry: Registry::new(),
+            registry,
+            tells_gpu_use,
+            gpu_ns: 0,
             coalitions: Coalitions::new(),
             ledgers: Ledgers::open(),
             scanned_at: Instant::now(),
@@ -194,6 +205,7 @@ impl Collector {
             boot,
             is_root: unix::is_root(),
             sees_everything: true,
+            tells_gpu_use: self.tells_gpu_use,
         }
     }
 
@@ -215,6 +227,7 @@ impl Collector {
             disk: self.registry.disk(),
             net: self.net.read(),
             gpu: self.registry.gpu(),
+            gpu_ns: self.tells_gpu_use.then_some(self.gpu_ns),
             space: space(),
         })
     }
@@ -292,6 +305,16 @@ impl Collector {
         let mut quiet = self.quiet;
         quiet.begin(now, cores.iter().map(|c| c.busy).sum::<u64>() * TICK);
         self.find_processes(now)?;
+        if self.tells_gpu_use {
+            let known = &mut self.known;
+            let all = &mut self.gpu_ns;
+            self.registry.gpu_work(|pid, ns| {
+                *all += ns;
+                if let Some(k) = known.get_mut(&pid) {
+                    k.gpu_ns += ns;
+                }
+            });
+        }
         let mut all = std::mem::take(&mut self.known);
         self.unsettled = false;
         let mut out = Vec::with_capacity(all.len());
@@ -333,6 +356,7 @@ impl Collector {
                 usage,
                 fresh,
                 service_disk: None,
+                gpu_ns: self.tells_gpu_use.then_some(known.gpu_ns),
             });
         }
         self.known = all;
