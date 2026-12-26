@@ -16,7 +16,7 @@ use crate::sys::{Host, ProcKey};
 /// Values move with every sample, rows only this often: a table that
 /// reshuffles four times a second cannot be read.
 const RERANK_EVERY: Duration = Duration::from_secs(1);
-/// Between rankings, being out of order by this much (in cores, and as a
+/// Between rankings, being out of order by this much (in cores or GPUs, and as a
 /// ratio) re-ranks at once: a sorted column has to look sorted.
 const GLARING: (f64, f64) = (0.05, 1.3);
 /// Rows hold still this long after a key press, so the row you are reaching
@@ -24,7 +24,8 @@ const GLARING: (f64, f64) = (0.05, 1.3);
 const HOLD_AFTER_KEY: Duration = Duration::from_secs(4);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// Below 1% of a core a process is idle, and ranking idle ones by CPU would
-/// only be ranking noise. They are ordered by memory instead.
+/// only be ranking noise. They are ordered by memory instead. The same goes for
+/// the GPU.
 pub const IDLE: f64 = 0.01;
 
 pub const INTERVALS_MS: [u64; 6] = [100, 200, 250, 500, 1000, 2000];
@@ -32,6 +33,7 @@ pub const INTERVALS_MS: [u64; 6] = [100, 200, 250, 500, 1000, 2000];
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
     Cpu,
+    Gpu,
     Memory,
     Disk,
 }
@@ -129,6 +131,7 @@ pub struct Row {
     pub open: bool,
     pub cpu: Option<f64>,
     pub estimated: bool,
+    pub gpu: Option<f64>,
     pub memory: Option<u64>,
     pub disk: Option<f64>,
     /// Only when the row is a single process.
@@ -334,14 +337,18 @@ impl App {
     }
 
     fn glaringly_out_of_order(&self, rows: &[Row]) -> bool {
+        let share = match self.sort {
+            Sort::Cpu => |r: &Row| r.cpu,
+            Sort::Gpu => |r: &Row| r.gpu,
+            Sort::Memory | Sort::Disk => return false,
+        };
         let mut above = f64::INFINITY;
-        self.sort == Sort::Cpu
-            && rows.iter().any(|r| {
-                let cpu = r.cpu.unwrap_or(0.0);
-                let wrong = cpu > above + GLARING.0 && cpu > above * GLARING.1;
-                above = above.min(cpu);
-                wrong
-            })
+        rows.iter().any(|r| {
+            let share = share(r).unwrap_or(0.0);
+            let wrong = share > above + GLARING.0 && share > above * GLARING.1;
+            above = above.min(share);
+            wrong
+        })
     }
 
     fn arrange(&self, rows: &mut [Row], rerank: bool) {
@@ -357,11 +364,12 @@ impl App {
     }
 
     fn compare(&self, a: &Row, b: &Row) -> Ordering {
-        let busy = |r: &Row| r.cpu.filter(|c| *c >= IDLE).unwrap_or(0.0);
-        let by_cpu = || busy(b).total_cmp(&busy(a));
+        let busy = |share: Option<f64>| share.filter(|s| *s >= IDLE).unwrap_or(0.0);
+        let by_cpu = || busy(b.cpu).total_cmp(&busy(a.cpu));
         let by_memory = || b.memory.cmp(&a.memory);
         let first = match self.sort {
             Sort::Cpu => by_cpu(),
+            Sort::Gpu => busy(b.gpu).total_cmp(&busy(a.gpu)).then_with(by_cpu),
             Sort::Memory => by_memory(),
             Sort::Disk => b
                 .disk
@@ -576,6 +584,8 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.set_open(Some(true)),
             KeyCode::Left | KeyCode::Char('h') => self.set_open(Some(false)),
             KeyCode::Char('c') => self.sort_by(Sort::Cpu),
+            KeyCode::Char('g') if self.host.tells_gpu_use => self.sort_by(Sort::Gpu),
+            KeyCode::Char('g') => self.say("this system does not say who uses the GPU".into()),
             KeyCode::Char('m') => self.sort_by(Sort::Memory),
             KeyCode::Char('d') => self.sort_by(Sort::Disk),
             KeyCode::Char('a') => {
@@ -653,6 +663,7 @@ fn proc_row(p: &Proc, child: bool) -> Row {
         open: false,
         cpu: p.cpu,
         estimated: p.estimated,
+        gpu: p.gpu,
         memory: p.memory,
         disk: p.disk,
         pid: (!p.estimated).then_some(p.key.pid),
@@ -698,6 +709,7 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
         open: open && count > 0,
         cpu: g.cpu,
         estimated,
+        gpu: g.gpu,
         memory: g.memory,
         disk: g.disk,
         pid: single.filter(|p| !p.estimated).map(|p| p.key.pid),
@@ -730,6 +742,7 @@ pub mod tests {
             boot: SystemTime::now() - Duration::from_secs(1_900_000),
             is_root: false,
             sees_everything: true,
+            tells_gpu_use: true,
         }
     }
 
@@ -744,6 +757,7 @@ pub mod tests {
             }),
             cpu: Some(cpu),
             estimated: false,
+            gpu: Some(0.0),
             memory: Some(memory_mb << 20),
             disk: Some(0.0),
             exited: false,
@@ -930,6 +944,39 @@ pub mod tests {
         assert_eq!(a.selected_index(), Some(3));
         press(&mut a, KeyCode::Char('c'));
         assert_eq!((pids(&a), a.selected.is_none()), (vec![1, 4, 3, 2], true));
+    }
+
+    #[test]
+    fn ranking_by_gpu_where_the_system_says_who_uses_it() {
+        let mut procs = vec![
+            proc(1, "cpu", 0.9, 1),
+            proc(2, "game", 0.1, 9),
+            proc(3, "browser", 0.2, 5),
+            proc(4, "browser", 0.3, 5),
+        ];
+        for (p, gpu) in procs
+            .iter_mut()
+            .zip([None, Some(0.5), Some(0.2), Some(0.4)])
+        {
+            p.gpu = gpu;
+        }
+        let mut a = app(procs.clone());
+        assert_eq!(names(&a), ["cpu", "browser", "game"]);
+        press(&mut a, KeyCode::Char('g'));
+        assert_eq!(names(&a), ["browser", "game", "cpu"]);
+        assert!((a.rows[0].gpu.unwrap() - 0.6).abs() < 1e-9);
+        assert_eq!(a.rows[2].gpu, None);
+        // A plainly wrong order is put right at once, as for the CPU.
+        let soon = a.ranked_at.unwrap() + Duration::from_millis(250);
+        procs[1].gpu = Some(0.9);
+        a.update(View::of(procs), soon);
+        assert_eq!(names(&a), ["game", "browser", "cpu"]);
+
+        a.host.tells_gpu_use = false;
+        press(&mut a, KeyCode::Char('c'));
+        press(&mut a, KeyCode::Char('g'));
+        assert_eq!(a.sort, Sort::Cpu);
+        assert!(a.notice(Instant::now()).is_some());
     }
 
     #[test]

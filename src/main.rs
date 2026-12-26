@@ -310,18 +310,19 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
     }
     writeln!(
         out,
-        "\n{:>8} {:>8} {:>10} {:>5}  APP",
-        "CPU", "MEMORY", "DISK", "PROCS"
+        "\n{:>8} {:>7} {:>8} {:>10} {:>5}  APP",
+        "CPU", "GPU", "MEMORY", "DISK", "PROCS"
     )?;
     let mut groups: Vec<_> = v.groups.iter().collect();
     groups.sort_by(|a, b| b.cpu.unwrap_or(0.0).total_cmp(&a.cpu.unwrap_or(0.0)));
     for g in groups {
         let cpu = g.cpu.map_or("-".into(), percent);
+        let gpu = g.gpu.map_or("-".into(), percent);
         let memory = g.memory.map_or("-".into(), bytes);
         let disk = g.disk.map_or("-".into(), |d| format!("{}/s", decimal(d)));
         writeln!(
             out,
-            "{cpu:>8} {memory:>8} {disk:>10} {:>5}  {}",
+            "{cpu:>8} {gpu:>7} {memory:>8} {disk:>10} {:>5}  {}",
             g.alive, g.name
         )?;
     }
@@ -343,8 +344,10 @@ mod tests {
     #[test]
     fn the_report_leaves_out_what_is_unknown() {
         let mut unknown = app::tests::proc(7, "secret", 0.0, 0);
-        (unknown.cpu, unknown.memory, unknown.disk) = (None, None, None);
-        let busy: Proc = app::tests::proc(8, "busy", 1.5, 100);
+        (unknown.cpu, unknown.gpu) = (None, None);
+        (unknown.memory, unknown.disk) = (None, None);
+        let mut busy: Proc = app::tests::proc(8, "busy", 1.5, 100);
+        busy.gpu = Some(0.25);
         let mut v = View::of(vec![unknown, busy]);
         v.cores = vec![0.75; 2];
         let calm = |text: &str| Remark {
@@ -363,8 +366,11 @@ mod tests {
             .take(2)
             .map(|l| l.split_whitespace().collect())
             .collect();
-        assert_eq!(rows[1], ["150.0%", "100", "MB", "0", "B/s", "1", "busy"]);
-        assert_eq!(rows[0], ["-", "-", "-", "1", "secret"]);
+        assert_eq!(
+            rows[1],
+            ["150.0%", "25.0%", "100", "MB", "0", "B/s", "1", "busy"]
+        );
+        assert_eq!(rows[0], ["-", "-", "-", "-", "1", "secret"]);
     }
 
     #[test]

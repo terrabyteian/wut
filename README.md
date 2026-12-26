@@ -50,7 +50,7 @@ wut --once                 # one plain-text report, for scripts
 | `enter` | open or close an app |
 | `x` | stop the selection, after asking |
 | `/` | filter by name, arguments, user or pid |
-| `c` `m` `d` | rank by CPU, memory, disk |
+| `c` `g` `m` `d` | rank by CPU, GPU, memory, disk |
 | `a` | one row per app, or per process |
 | `t` | temperatures, and back |
 | `space` | pause |
@@ -79,6 +79,9 @@ A part near the limit it reports also shows up in the top line of the usage scre
 ## What the numbers mean
 
 - **CPU**: 100% is one core. Always an average over the last second, however fast the screen refreshes.
+- **GPU**: 100% is a whole graphics processor. Also an average over the last second. The
+  column is only there where the system says whom the GPU works for. On macOS the GPU line at the
+  top is what they add up to. On Linux it is the driver's own figure, which can differ.
 - **Memory**: what would come back if the process quit. On macOS that is the
   physical footprint, the figure Activity Monitor shows; on Linux it is
   resident minus shared memory. Neither is RSS, which counts shared libraries
@@ -97,17 +100,19 @@ kernel keeps of every process, as live as those of your own. Their disk use is o
 known per service, so where hidden processes share one (the kernel and `launchd`, for
 example) it stays unknown.
 
-**Linux** hides only the disk use of other users' processes. GPU load is shown
-for AMD, and for NVIDIA with its own driver; Intel's needs root.
+**Linux** hides the disk use of other users' processes, and on AMD and Intel also their
+GPU use. The load of the whole GPU is shown for AMD, and for NVIDIA with its own driver;
+Intel's needs root. GPU use per app is shown for those two as well, for Intel with the
+`i915` driver (not yet `xe`), and on a Raspberry Pi.
 
 ## Cost
 
-About 1.5% of one core at 4 refreshes per second and 1% at one, everything
+About 2% of one core at 4 refreshes per second and 1% at one, everything
 included, with a thousand processes on an M5 Pro under macOS. `top` takes 8% at one per
 second. The title line shows what wut is using right now.
 
-Idle processes are read once a second, or twice when something is using CPU time
-that the ones being watched do not explain.
+Idle processes are read twice a second, or up to four times when something is using CPU
+time that the ones being watched do not explain.
 
 ## License
 

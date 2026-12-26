@@ -748,6 +748,7 @@ struct Columns {
     name: usize,
     /// 0 if there is none.
     bar: usize,
+    gpu: bool,
     memory: bool,
     disk: bool,
     pid: bool,
@@ -756,19 +757,23 @@ struct Columns {
 }
 
 const FIXED: usize = 8 + 1 + 2 + 8 + 2 + 8 + 2 + 6;
+const GPU: usize = 2 + 6;
 
-fn layout(width: usize, sort: Sort) -> Columns {
+/// `gpu`: whether there is anything to say about it.
+fn layout(width: usize, sort: Sort, gpu: bool) -> Columns {
     let bar = (width / 7).clamp(6, 18);
     let user = if width >= 105 { 15 } else { 0 };
-    let rest = width.saturating_sub(FIXED + bar + user);
+    let fixed = FIXED + if gpu { GPU } else { 0 };
+    let rest = width.saturating_sub(fixed + bar + user);
     if rest < NAME {
-        return narrow_layout(width, sort);
+        return narrow_layout(width, sort, gpu);
     }
     let name = rest.min(34);
     let detail = rest - name;
     let all = Columns {
         name,
         bar,
+        gpu,
         memory: true,
         disk: true,
         pid: true,
@@ -791,8 +796,9 @@ fn layout(width: usize, sort: Sort) -> Columns {
 
 /// A name nobody can read says nothing about who is responsible, so that comes
 /// first, then CPU and what the rows are ranked by, then the others.
-fn narrow_layout(width: usize, sort: Sort) -> Columns {
-    let mut left = width.saturating_sub(8 + 10);
+fn narrow_layout(width: usize, sort: Sort, gpu: bool) -> Columns {
+    let ranked = if sort == Sort::Gpu { GPU } else { 10 };
+    let mut left = width.saturating_sub(8 + ranked);
     let name = left.min(NAME);
     left -= name;
     let mut take = |want: usize| {
@@ -802,13 +808,15 @@ fn narrow_layout(width: usize, sort: Sort) -> Columns {
     };
     let bar = take(1 + 6);
     let other = take(10);
+    let gpu = sort == Sort::Gpu || (gpu && take(GPU));
     let pid = take(8);
     let more = if bar { left.min(8) } else { left };
     Columns {
         name: name + more,
         bar: if bar { 6 + left - more } else { 0 },
-        memory: sort != Sort::Disk || other,
-        disk: sort == Sort::Disk || other,
+        gpu,
+        memory: !matches!(sort, Sort::Disk | Sort::Gpu) || other,
+        disk: sort == Sort::Disk || (sort != Sort::Gpu && other),
         pid,
         user: 0,
         detail: 0,
@@ -828,7 +836,7 @@ fn bar_scale(rows: &[Row]) -> f64 {
 
 fn draw_table(f: &mut Buffer, app: &mut App, area: Rect) {
     app.set_page(area.height.saturating_sub(1) as usize);
-    let c = layout(area.width as usize, app.sort);
+    let c = layout(area.width as usize, app.sort, app.host.tells_gpu_use);
     let scale = bar_scale(&app.rows);
 
     let head = |text: String, sort: Option<Sort>| {
@@ -871,6 +879,9 @@ fn draw_table(f: &mut Buffer, app: &mut App, area: Rect) {
     ];
     if c.bar > 0 {
         spans.push(head(format!(" {:>w$}", cores, w = c.bar), None));
+    }
+    if c.gpu {
+        spans.push(head(format!("  {:>6}", "GPU"), Some(Sort::Gpu)));
     }
     if c.memory {
         spans.push(head(format!("  {:>8}", "Memory"), Some(Sort::Memory)));
@@ -968,6 +979,12 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         bar(cpu / scale, c.bar)
     };
     let quiet = |known: bool, small: bool| if !known || small { dim() } else { Style::new() };
+    let gpu = match row.gpu {
+        None => "–".into(),
+        // Most programs never touch it, and those that do should stand out.
+        Some(g) if g < 0.0005 => "0".into(),
+        Some(g) => percent(g),
+    };
     let memory = row.memory.map_or("–".into(), bytes);
     let disk = match row.disk {
         None => "–".into(),
@@ -980,6 +997,12 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
     if c.bar > 0 {
         spans.push(Span::raw(" "));
         spans.push(Span::from(fit(&bar_text, c.bar)).fg(load_color(cpu)));
+    }
+    if c.gpu {
+        spans.push(Span::styled(
+            format!("  {gpu:>6}"),
+            quiet(row.gpu.is_some(), row.gpu.unwrap_or(0.0) < IDLE),
+        ));
     }
     if c.memory {
         spans.push(Span::styled(
@@ -1017,7 +1040,8 @@ fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
     let amount = |g: &Group| match by {
         Sort::Disk => g.disk.filter(|d| *d >= 1000.0),
         Sort::Cpu => g.cpu.filter(|c| *c >= IDLE),
-        _ => g.memory.map(|m| m as f64),
+        Sort::Gpu => g.gpu.filter(|g| *g >= IDLE),
+        Sort::Memory => g.memory.map(|m| m as f64),
     };
     let mut all: Vec<_> = groups
         .iter()
@@ -1035,8 +1059,8 @@ fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
 fn amount_text(by: Sort, amount: f64) -> String {
     match by {
         Sort::Disk => format!("{}/s", decimal(amount)),
-        Sort::Cpu => percent(amount),
-        _ => bytes(amount as u64),
+        Sort::Cpu | Sort::Gpu => percent(amount),
+        Sort::Memory => bytes(amount as u64),
     }
 }
 
@@ -1044,7 +1068,8 @@ fn ranking_title(by: Sort) -> &'static str {
     match by {
         Sort::Disk => "Most disk",
         Sort::Cpu => "Most CPU",
-        _ => "Most memory",
+        Sort::Gpu => "Most GPU",
+        Sort::Memory => "Most memory",
     }
 }
 
@@ -1208,7 +1233,11 @@ fn keys(app: &App, width: usize, rows: usize, narrow: bool) -> Vec<Line<'static>
         ("enter", "open"),
         ("x", "stop"),
         ("/", "filter"),
-        ("c m d", "rank by cpu, memory, disk"),
+        if app.host.tells_gpu_use {
+            ("c g m d", "rank by cpu, gpu, memory, disk")
+        } else {
+            ("c m d", "rank by cpu, memory, disk")
+        },
         ("a", if app.flat { "by app" } else { "every process" }),
         ("space", pause),
         ("+ -", "speed"),
@@ -1222,7 +1251,11 @@ fn keys(app: &App, width: usize, rows: usize, narrow: bool) -> Vec<Line<'static>
         ("x", "stop"),
         ("↑↓", "select"),
         ("enter", "open"),
-        ("c m d", "rank"),
+        if app.host.tells_gpu_use {
+            ("c g m d", "rank")
+        } else {
+            ("c m d", "rank")
+        },
         ("a", if app.flat { "by app" } else { "every process" }),
         ("space", pause),
         ("+ -", "speed"),
@@ -1366,7 +1399,8 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
     } else {
         &[
             ("100% CPU", "one core kept busy; a program can use several"),
-            ("CPU, disk", "averages over the last second"),
+            ("100% GPU", "all the time of a whole graphics processor"),
+            ("Averages", "CPU, GPU and disk are over the last second"),
             ("Memory", WORDS.process_memory),
             ("~", "estimated: CPU time that no visible process used"),
             ("–", "unknown: the system will not say without sudo"),
@@ -1375,7 +1409,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("enter  ← →", "open or close an app's processes"),
             ("x", "stop the selection (asks first)"),
             ("/", "filter by name, arguments, user or pid"),
-            ("c  m  d", "rank by CPU, memory or disk"),
+            ("c  g  m  d", "rank by CPU, GPU, memory or disk"),
             ("a", "one row per app, or per process"),
             ("t  tab", "temperatures, fans and power"),
             ("space", "freeze the screen"),
@@ -1428,6 +1462,9 @@ pub mod tests {
             7.5,
             4000,
         ));
+        for (p, gpu) in procs.iter_mut().zip([0.31, 0.004]) {
+            p.gpu = Some(gpu);
+        }
         procs[3].cpu = None;
         procs[3].memory = None;
         a.update(
@@ -1530,7 +1567,7 @@ pub mod tests {
             "peak",
             "Most memory",
             "Most disk",
-            "c m d rank",
+            "c g m d rank",
         ];
         for (w, h) in [(42, 45), (42, 20), (42, 12), (50, 45), (60, 20), (79, 15)] {
             has(w, h, &always);
@@ -1543,12 +1580,28 @@ pub mod tests {
 
     #[test]
     fn names_can_be_read_and_headings_stand_over_their_columns() {
-        for w in 40..200 {
-            for sort in [Sort::Cpu, Sort::Memory, Sort::Disk] {
-                let c = layout(w, sort);
+        let sorts = [Sort::Cpu, Sort::Gpu, Sort::Memory, Sort::Disk];
+        for (w, tells_gpu_use) in (40..200).flat_map(|w| [(w, true), (w, false)]) {
+            for sort in sorts
+                .into_iter()
+                .filter(|s| tells_gpu_use || *s != Sort::Gpu)
+            {
+                let c = layout(w, sort, tells_gpu_use);
                 assert!(c.name >= NAME, "{} of {w}", c.name);
-                assert!(if sort == Sort::Disk { c.disk } else { c.memory });
+                assert!(match sort {
+                    Sort::Disk => c.disk,
+                    Sort::Gpu => c.gpu,
+                    Sort::Cpu | Sort::Memory => c.memory,
+                });
+                assert!(!c.gpu || tells_gpu_use);
                 let mut a = demo();
+                a.host.tells_gpu_use = tells_gpu_use;
+                for p in &mut a.view.procs {
+                    p.gpu = Some(0.25);
+                }
+                a.view = View::of(a.view.procs);
+                press(&mut a, KeyCode::Char('a'));
+                press(&mut a, KeyCode::Char('a'));
                 a.sort = sort;
                 let area = Rect::new(0, 0, w as u16, 12);
                 let mut b = Buffer::empty(area);
@@ -1568,6 +1621,10 @@ pub mod tests {
                 if let Some(end) = ends("Memory") {
                     assert_eq!(row[end], 'B', "at {w}");
                 }
+                if let Some(end) = ends("GPU") {
+                    assert_eq!(row[end], '%', "at {w}");
+                }
+                assert_eq!(ends("GPU").is_some(), c.gpu);
                 assert_eq!(ends("Memory").is_some(), c.memory);
                 assert_eq!(ends("Disk").is_some(), c.disk);
             }
@@ -1697,12 +1754,12 @@ pub mod tests {
     #[test]
     fn unknown_is_a_dash_and_never_zero() {
         let mut p = proc(1, "secret", 0.0, 0);
-        (p.cpu, p.memory, p.disk) = (None, None, None);
+        (p.cpu, p.gpu, p.memory, p.disk) = (None, None, None, None);
         let mut a = App::new(host(), 250);
         a.update(View::of(vec![p]), Instant::now());
         let s = screen(&mut a, 100, 24);
         let row = s.iter().find(|l| l.contains("secret")).unwrap();
-        assert_eq!(row.matches('–').count(), 3, "{row}");
+        assert_eq!(row.matches('–').count(), 4, "{row}");
         for label in ["Disk ", "Network"] {
             let row = s.iter().find(|l| l.contains(label)).unwrap();
             assert_eq!(row.matches('–').count(), 2, "{row}");

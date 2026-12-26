@@ -30,6 +30,8 @@ pub use macos::{started, Collector};
 pub use smc::Thermometer;
 
 #[cfg(target_os = "linux")]
+mod drm;
+#[cfg(target_os = "linux")]
 mod hwmon;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -62,7 +64,7 @@ pub const WORDS: Words = Words {
 pub const WORDS: Words = Words {
     memory_parts: ["apps", "kernel", "packed"],
     process_memory: "resident minus shared, so that apps add up",
-    root_hint: "Disk use of other users' processes needs sudo.",
+    root_hint: "Disk and some GPU use of other users' processes needs sudo.",
 };
 
 /// PIDs are reused, so a pid alone never identifies a process.
@@ -81,6 +83,8 @@ pub struct Host {
     pub is_root: bool,
     /// Whether every process that can use the CPU is visible to us.
     pub sees_everything: bool,
+    /// Whether the GPU says whom it works for.
+    pub tells_gpu_use: bool,
 }
 
 /// Cores of one kind, fastest kind first.
@@ -99,6 +103,9 @@ pub struct Sample {
     /// Bytes received / sent by physical network interfaces since boot.
     pub net: Option<Flow>,
     pub gpu: Option<Gpu>,
+    /// How long the GPU has worked for all processes together, in nanoseconds since we
+    /// started. Where this is known it goes before `gpu.busy`.
+    pub gpu_ns: Option<u64>,
     /// Bytes (free, total) on the volume that holds user data.
     pub space: Option<(u64, u64)>,
     pub procs: Vec<RawProc>,
@@ -170,6 +177,9 @@ pub struct RawProc {
     /// written, if it is the only process of that. Others may have been before
     /// it, so not all of this is its own. Only looked up if `fresh`.
     pub service_disk: Option<Flow>,
+    /// How long a GPU has worked for it, in nanoseconds since we first saw it.
+    /// Read for every sample, also if the rest is not `fresh`.
+    pub gpu_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]

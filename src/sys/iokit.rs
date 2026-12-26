@@ -1,8 +1,10 @@
-//! The few IORegistry values wut needs: drive counters, GPU load, core kinds.
+//! The few IORegistry values wut needs: drive counters, GPU load and who causes it,
+//! core kinds.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
 use super::{Flow, Gpu};
+use crate::fast::Map;
 
 type CFTypeRef = *const c_void;
 type IoObject = u32;
@@ -20,6 +22,9 @@ extern "C" {
     fn CFNumberGetTypeID() -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFDataGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(a: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
     fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> u8;
     fn CFStringCreateWithCString(a: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
@@ -33,6 +38,8 @@ extern "C" {
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     fn IOServiceGetMatchingServices(port: u32, matching: *mut c_void, it: *mut IoObject) -> i32;
     fn IOIteratorNext(it: IoObject) -> IoObject;
+    fn IOIteratorIsValid(it: IoObject) -> u32;
+    fn IORegistryEntryGetRegistryEntryID(e: IoObject, id: *mut u64) -> i32;
     fn IOObjectRelease(o: IoObject) -> i32;
     fn IORegistryEntryCreateCFProperty(
         e: IoObject,
@@ -67,20 +74,7 @@ impl Cf {
     }
     /// A value inside a dictionary, passed to `read` while the dictionary is alive.
     fn get<T>(&self, key: &str, read: impl Fn(CFTypeRef) -> Option<T>) -> Option<T> {
-        let key = Cf::string(key)?;
-        // SAFETY: the type is checked before use; the borrowed value cannot
-        // outlive `self` because `read` returns an owned `T`.
-        unsafe {
-            if CFGetTypeID(self.0) != CFDictionaryGetTypeID() {
-                return None;
-            }
-            let v = CFDictionaryGetValue(self.0, key.0);
-            if v.is_null() {
-                None
-            } else {
-                read(v)
-            }
-        }
+        value(self.0, &Cf::string(key)?, read)
     }
     fn number(&self, key: &str) -> Option<u64> {
         self.get(key, as_u64)
@@ -91,6 +85,36 @@ impl Drop for Cf {
     fn drop(&mut self) {
         // SAFETY: constructed only from +1 references.
         unsafe { CFRelease(self.0) }
+    }
+}
+
+/// Looks up `key` if `dict` is a dictionary.
+fn value<T>(dict: CFTypeRef, key: &Cf, read: impl Fn(CFTypeRef) -> Option<T>) -> Option<T> {
+    // SAFETY: the type is checked before use; the borrowed value cannot outlive
+    // the dictionary because `read` returns an owned `T`.
+    unsafe {
+        if CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+            return None;
+        }
+        let v = CFDictionaryGetValue(dict, key.0);
+        if v.is_null() {
+            None
+        } else {
+            read(v)
+        }
+    }
+}
+
+/// The sum of a number that every dictionary in a list has.
+fn sum(list: &Cf, key: &Cf) -> Option<u64> {
+    // SAFETY: the type is checked first, and each item is borrowed from `list`
+    // only while that is alive.
+    unsafe {
+        if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+            return None;
+        }
+        let items = (0..CFArrayGetCount(list.0)).map(|i| CFArrayGetValueAtIndex(list.0, i));
+        Some(items.filter_map(|item| value(item, key, as_u64)).sum())
     }
 }
 
@@ -143,7 +167,9 @@ impl Drop for Entry {
 
 impl Entry {
     fn property(&self, key: &str) -> Option<Cf> {
-        let key = Cf::string(key)?;
+        self.property_named(&Cf::string(key)?)
+    }
+    fn property_named(&self, key: &Cf) -> Option<Cf> {
         // SAFETY: valid entry and key; returns a +1 reference or null.
         Cf::own(unsafe { IORegistryEntryCreateCFProperty(self.0, key.0, std::ptr::null(), 0) })
     }
@@ -160,10 +186,29 @@ impl Entry {
             )
         })
     }
+    /// Unlike a pid or a handle, never used again for something else.
+    fn id(&self) -> Option<u64> {
+        let mut id = 0;
+        // SAFETY: a valid entry and a plain out-parameter.
+        let rc = unsafe { IORegistryEntryGetRegistryEntryID(self.0, &mut id) };
+        (rc == KERN_SUCCESS).then_some(id)
+    }
+    /// What is attached to it, or `None` if that changed while we were looking.
+    fn children(&self, plane: &CStr) -> Option<Vec<Entry>> {
+        let mut it = 0;
+        // SAFETY: a valid entry, a NUL-terminated name and a plain out-parameter.
+        let rc = unsafe { IORegistryEntryGetChildIterator(self.0, plane.as_ptr(), &mut it) };
+        if rc != KERN_SUCCESS {
+            return None;
+        }
+        let it = Entry(it);
+        let all = drain(&it);
+        // SAFETY: an iterator that is still ours. It ends early if the list changed.
+        (unsafe { IOIteratorIsValid(it.0) } != 0).then_some(all)
+    }
 }
 
-fn drain(iterator: IoObject) -> Vec<Entry> {
-    let it = Entry(iterator);
+fn drain(it: &Entry) -> Vec<Entry> {
     // SAFETY: each returned object is a +1 reference, 0 ends the iteration.
     std::iter::from_fn(|| match unsafe { IOIteratorNext(it.0) } {
         0 => None,
@@ -177,7 +222,7 @@ fn services(class: &CStr) -> Vec<Entry> {
     // SAFETY: IOServiceGetMatchingServices consumes the matching dictionary.
     let rc = unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(class.as_ptr()), &mut it) };
     if rc == KERN_SUCCESS {
-        drain(it)
+        drain(&Entry(it))
     } else {
         Vec::new()
     }
@@ -187,6 +232,26 @@ fn services(class: &CStr) -> Vec<Entry> {
 pub struct Registry {
     drives: Vec<Entry>,
     gpus: Vec<Entry>,
+    /// By registry id.
+    clients: Map<u64, Client>,
+}
+
+/// A connection to a GPU. The driver keeps an account of each, which anybody may read.
+struct Client {
+    /// `None` for what is not a connection of some process.
+    pid: Option<i32>,
+    /// Nanoseconds the GPU has worked for it, on the command queues it has now.
+    worked: u64,
+}
+
+/// From `pid 418, WindowServer`.
+fn creator_pid(creator: &str) -> Option<i32> {
+    creator
+        .strip_prefix("pid ")?
+        .split(',')
+        .next()?
+        .parse()
+        .ok()
 }
 
 impl Registry {
@@ -194,6 +259,7 @@ impl Registry {
         let mut r = Registry {
             drives: Vec::new(),
             gpus: services(c"IOAccelerator"),
+            clients: Map::default(),
         };
         r.rescan();
         r
@@ -227,6 +293,52 @@ impl Registry {
             })
     }
 
+    /// Hands `add` pids, and for how many nanoseconds a GPU has worked for them since
+    /// the last time. Returns whether that is known here.
+    pub fn gpu_work(&mut self, mut add: impl FnMut(i32, u64)) -> bool {
+        let keys = ["AppUsage", "accumulatedGPUTime"].map(Cf::string);
+        let [Some(usage), Some(time)] = &keys else {
+            return false;
+        };
+        let mut all = Vec::new();
+        for gpu in &self.gpus {
+            // One left out would seem to be new the next time, with all it ever did.
+            let list = (0..4).find_map(|_| gpu.children(c"IOService"));
+            let Some(list) = list else { return false };
+            all.extend(list);
+        }
+        let mut told = false;
+        let mut current = Map::default();
+        current.reserve(all.len());
+        for entry in all {
+            let Some(id) = entry.id() else { continue };
+            let mut client = self.clients.remove(&id).unwrap_or_else(|| {
+                let creator = entry.property("IOUserClientCreator");
+                Client {
+                    pid: creator.and_then(|c| creator_pid(&as_text(c.0)?)),
+                    worked: 0,
+                }
+            });
+            let account = || sum(&entry.property_named(usage)?, time);
+            if let Some((pid, worked)) = client.pid.and_then(|pid| Some((pid, account()?))) {
+                told = true;
+                // A queue that was closed takes its time with it. What the others did
+                // meanwhile is lost then, rather than made up.
+                let more = worked.saturating_sub(client.worked);
+                client.worked = worked;
+                if more > 0 {
+                    add(pid, more);
+                }
+            }
+            current.insert(id, client);
+        }
+        self.clients = current;
+        told
+    }
+
+    /// `busy` is what the driver says, which is only good for where `gpu_work` knows
+    /// nothing: it is about the time since anybody last asked, so with two programs
+    /// asking, both get nonsense.
     pub fn gpu(&self) -> Option<Gpu> {
         self.gpus.iter().find_map(|g| {
             let s = g.property("PerformanceStatistics")?;
@@ -244,21 +356,13 @@ impl Registry {
 /// Core numbering does not follow speed: on an M5 Pro the fastest cores are
 /// the last six, so this has to be looked up.
 pub fn core_kinds() -> Vec<(usize, String)> {
-    let mut it = 0;
-    // SAFETY: constant NUL-terminated paths; a 0 entry is rejected.
-    let rc = unsafe {
-        let cpus = IORegistryEntryFromPath(0, c"IODeviceTree:/cpus".as_ptr());
-        if cpus == 0 {
-            return Vec::new();
-        }
-        let cpus = Entry(cpus);
-        IORegistryEntryGetChildIterator(cpus.0, c"IODeviceTree".as_ptr(), &mut it)
-    };
-    if rc != KERN_SUCCESS {
+    // SAFETY: a constant NUL-terminated path; a 0 entry is rejected.
+    let cpus = unsafe { IORegistryEntryFromPath(0, c"IODeviceTree:/cpus".as_ptr()) };
+    if cpus == 0 {
         return Vec::new();
     }
-    drain(it)
-        .iter()
+    let cpus = Entry(cpus).children(c"IODeviceTree").unwrap_or_default();
+    cpus.iter()
         .filter_map(|c| {
             let id = as_u64(c.property("logical-cpu-id")?.0)?;
             Some((id as usize, as_text(c.property("cluster-type")?.0)?))
@@ -277,5 +381,28 @@ mod tests {
         let class = services(c"IOPlatformExpertDevice");
         assert!(class[0].property("wut has no such property").is_none());
         assert!(class[0].inherited("wut has no such property").is_none());
+    }
+
+    #[test]
+    fn connections_to_a_gpu_belong_to_processes() {
+        assert_eq!(creator_pid("pid 418, WindowServer"), Some(418));
+        assert_eq!(creator_pid("pid 7, a, b"), Some(7));
+        assert_eq!(creator_pid("WindowServer"), None);
+        let mut r = Registry::new();
+        let mut before = 0;
+        // Virtual Macs have a GPU that does not tell.
+        if !r.gpu_work(|pid, ns| {
+            assert!(pid > 0);
+            before += ns;
+        }) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut since = 0;
+        assert!(r.gpu_work(|_, ns| since += ns));
+        // Only what is new, which cannot be more than all the time there was.
+        let most = start.elapsed().as_nanos() as u64 * 3 / 2 * r.gpus.len() as u64;
+        assert!(since < most, "{since} ns of {most}, after {before}");
     }
 }
