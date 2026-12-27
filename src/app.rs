@@ -9,9 +9,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fast::{Map, Set};
 use crate::heat::{Heat, Part};
-use crate::identity::clean;
 use crate::model::{group, Group, Proc, View};
 
+use crate::identity::clean;
 use crate::sys::{Host, ProcKey};
 
 /// Values move with every sample, rows only this often: a table that
