@@ -1,7 +1,7 @@
 //! Linux collector: everything comes from /proc and /sys.
 
 use std::borrow::Cow;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fmt::Write;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -126,7 +126,7 @@ impl Collector {
             },
             // Only root would see all of it, and the drivers' figures are good.
             gpu_ns: None,
-            space: space(),
+            space: space(&self.home),
         };
         self.files = files;
         Ok(sample)
@@ -641,17 +641,22 @@ fn gpu(device: &Path) -> Option<Gpu> {
     })
 }
 
-fn space() -> Option<(u64, u64)> {
-    // SAFETY: zeroed is valid for statvfs, the path is NUL-terminated.
-    unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(c"/".as_ptr(), &mut s) == 0).then(|| {
-            // These fields are narrower on some architectures.
-            #[allow(clippy::unnecessary_cast)]
-            let unit = s.f_frsize as u64;
-            (s.f_bavail * unit, s.f_blocks * unit)
-        })
-    }
+/// Of the volume that holds `home`, or of `/` if that one cannot be asked or has no
+/// size, like some that programs provide.
+fn space(home: &str) -> Option<(u64, u64)> {
+    let ask = |path: &str| {
+        let path = CString::new(path).ok()?;
+        // SAFETY: zeroed is valid for statvfs, the path is NUL-terminated.
+        let s = unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(path.as_ptr(), &mut s) == 0).then_some(s)
+        }?;
+        // These fields are narrower on some architectures.
+        #[allow(clippy::unnecessary_cast)]
+        let unit = s.f_frsize as u64;
+        (s.f_blocks > 0).then_some((s.f_bavail * unit, s.f_blocks * unit))
+    };
+    ask(home).or_else(|| ask("/"))
 }
 
 fn chip() -> String {
@@ -807,6 +812,40 @@ mod tests {
         let card = card.unwrap();
         assert!(none, "a card that does not tell its load has no line");
         assert_eq!((card.busy, card.memory_total), (0.42, Some(1024)));
+    }
+
+    /// Homes often have a volume of their own, and `/` can be a small image that is
+    /// full by design.
+    #[test]
+    fn free_space_is_that_of_the_volume_with_the_home_directory() {
+        let mut c = Collector::new().unwrap();
+        let mut space = |home: &str| {
+            c.home = home.into();
+            c.sample().unwrap().space.unwrap()
+        };
+        let df = |path: &str| {
+            let out = std::process::Command::new("df")
+                .args(["-Pk", path])
+                .output();
+            let out = String::from_utf8(out.unwrap().stdout).unwrap();
+            let line: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
+            let kib = |i: usize| line[i].parse::<u64>().unwrap();
+            (kib(3), kib(1))
+        };
+        // Everywhere a volume of its own.
+        let (_, dev) = space("/dev");
+        assert_eq!(dev.div_ceil(1024), df("/dev").1);
+        // One that is partly used, so that free and total cannot be mistaken.
+        let (free, total) = space("/");
+        let expected = df("/");
+        assert_ne!(dev, total);
+        assert_eq!(total.div_ceil(1024), expected.1);
+        // Others write to it meanwhile.
+        assert!((free / 1024).abs_diff(expected.0) < expected.1 / 50);
+        // No home, one that is not there, and one whose volume has no size.
+        for home in ["", "/no/such/home", "/proc"] {
+            assert_eq!(space(home).1, total, "{home}");
+        }
     }
 
     #[test]
