@@ -4,8 +4,10 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::fmt::Write;
 use std::fs;
+use std::io::{Error, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,6 +26,10 @@ use crate::identity::{basename, clean, describe, Raw};
 const REIDENTIFY: Nanos = 60 * SEC;
 /// Inode of the machine's own pid namespace (PROC_PID_INIT_INO).
 const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
+/// How often the volume with the home directory is asked for its free space.
+const SPACE_EVERY: Duration = Duration::from_secs(2);
+/// An answer older than this no longer counts: the volume has stopped answering.
+const SPACE_HOLDS: Duration = Duration::from_secs(6);
 const PF_KTHREAD: u64 = 0x0020_0000;
 
 struct Known {
@@ -43,6 +49,7 @@ struct Known {
 pub struct Collector {
     page: u64,
     home: String,
+    space: Space,
     known: Map<i32, Known>,
     users: Map<u32, Arc<str>>,
     /// Block device or interface name → whether it is real hardware.
@@ -64,10 +71,12 @@ impl Collector {
     pub fn new() -> Result<Self> {
         fs::metadata("/proc/stat").context("wut needs /proc")?;
         let mut nvidia = Nvml::open();
+        let home = std::env::var("HOME").unwrap_or_default();
         Ok(Collector {
             // SAFETY: sysconf has no preconditions.
             page: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64,
-            home: std::env::var("HOME").unwrap_or_default(),
+            space: Space::watch(home.clone()),
+            home,
             known: Map::default(),
             users: Map::default(),
             drives: Map::default(),
@@ -126,7 +135,7 @@ impl Collector {
             },
             // Only root would see all of it, and the drivers' figures are good.
             gpu_ns: None,
-            space: space(&self.home),
+            space: self.space.at(at),
         };
         self.files = files;
         Ok(sample)
@@ -641,22 +650,61 @@ fn gpu(device: &Path) -> Option<Gpu> {
     })
 }
 
-/// Of the volume that holds `home`, or of `/` if that one cannot be asked or has no
-/// size, like some that programs provide.
+/// Bytes (free, total), asked for on a thread of its own: a home on the network can
+/// answer late or never, which a sample of everything else must not wait for.
+struct Space {
+    answers: Receiver<(Instant, Option<(u64, u64)>)>,
+    last: Option<(Instant, Option<(u64, u64)>)>,
+}
+
+impl Space {
+    fn watch(home: String) -> Self {
+        let (tx, answers) = mpsc::channel();
+        std::thread::spawn(move || loop {
+            let answer = space(&home);
+            if tx.send((Instant::now(), answer)).is_err() {
+                return;
+            }
+            std::thread::sleep(SPACE_EVERY);
+        });
+        Space {
+            answers,
+            last: None,
+        }
+    }
+
+    /// `None` as long as there is no answer, and again when they stop coming.
+    fn at(&mut self, now: Instant) -> Option<(u64, u64)> {
+        self.last = self.answers.try_iter().last().or(self.last);
+        let (then, space) = self.last?;
+        space.filter(|_| now.saturating_duration_since(then) < SPACE_HOLDS)
+    }
+}
+
+/// Of the volume that holds `home`, or of `/` if there is no such directory or its
+/// volume has no size, like some that programs provide. One that is there but fails
+/// to answer is unknown: the figures of `/` would pass for its own.
 fn space(home: &str) -> Option<(u64, u64)> {
-    let ask = |path: &str| {
-        let path = CString::new(path).ok()?;
+    let ask = |path: &str| -> std::io::Result<Option<(u64, u64)>> {
+        let path = CString::new(path)?;
         // SAFETY: zeroed is valid for statvfs, the path is NUL-terminated.
         let s = unsafe {
             let mut s: libc::statvfs = std::mem::zeroed();
-            (libc::statvfs(path.as_ptr(), &mut s) == 0).then_some(s)
-        }?;
+            if libc::statvfs(path.as_ptr(), &mut s) != 0 {
+                return Err(Error::last_os_error());
+            }
+            s
+        };
         // These fields are narrower on some architectures.
         #[allow(clippy::unnecessary_cast)]
         let unit = s.f_frsize as u64;
-        (s.f_blocks > 0).then_some((s.f_bavail * unit, s.f_blocks * unit))
+        Ok((s.f_blocks > 0).then_some((s.f_bavail * unit, s.f_blocks * unit)))
     };
-    ask(home).or_else(|| ask("/"))
+    match ask(home) {
+        Ok(Some(space)) => Some(space),
+        Err(e) if e.kind() != ErrorKind::NotFound => None,
+        _ => ask("/").ok()?,
+    }
 }
 
 fn chip() -> String {
@@ -818,11 +866,7 @@ mod tests {
     /// full by design.
     #[test]
     fn free_space_is_that_of_the_volume_with_the_home_directory() {
-        let mut c = Collector::new().unwrap();
-        let mut space = |home: &str| {
-            c.home = home.into();
-            c.sample().unwrap().space.unwrap()
-        };
+        let space = |home: &str| space(home).unwrap();
         let df = |path: &str| {
             let out = std::process::Command::new("df")
                 .args(["-Pk", path])
@@ -846,6 +890,38 @@ mod tests {
         for home in ["", "/no/such/home", "/proc"] {
             assert_eq!(space(home).1, total, "{home}");
         }
+        // One that is not simply missing: `/` must not pass for it.
+        assert_eq!(super::space(&"x".repeat(5000)), None);
+    }
+
+    #[test]
+    fn free_space_is_unknown_until_a_volume_answers_and_when_it_stops() {
+        let mut c = Collector::new().unwrap();
+        let (tx, answers) = mpsc::channel();
+        c.space = Space {
+            answers,
+            last: None,
+        };
+        assert_eq!(c.sample().unwrap().space, None);
+        let t = Instant::now();
+        let after = |s| t + Duration::from_secs(s);
+        tx.send((t, Some((1, 9)))).unwrap();
+        tx.send((after(2), Some((2, 9)))).unwrap();
+        assert_eq!(c.space.at(after(2)), Some((2, 9)));
+        assert_eq!(c.space.at(after(7)), Some((2, 9)), "one answer is late");
+        assert_eq!(c.space.at(after(8)), None);
+        tx.send((after(60), Some((3, 9)))).unwrap();
+        assert_eq!(c.space.at(after(60)), Some((3, 9)), "it is back");
+        tx.send((after(62), None)).unwrap();
+        assert_eq!(c.space.at(after(62)), None, "it failed");
+
+        // And the thread that asks, from its first answer on.
+        c.space = Space::watch("/dev".into());
+        let found = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            c.sample().unwrap().space
+        });
+        assert_eq!(found.unwrap().1, space("/dev").unwrap().1);
     }
 
     #[test]
