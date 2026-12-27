@@ -27,7 +27,7 @@ script:
 4. Builds darwin-arm64 natively and both Linux targets with `cargo zigbuild`,
    packaging each as `dist/wut-v0.2.0-<os>-<arch>.tar.gz`, then writes
    `dist/SHA256SUMS` covering the three archives (with `sha256sum`, or
-   `shasum -a 256` if that is missing) and checks it verifies.
+   `shasum -a 256` if that is missing) and checks it against them.
 5. Only then commits the bump (`chore: bump version to 0.2.0`), creates the
    annotated tag `v0.2.0`, pushes branch + tag, and creates the GitHub
    release with `--generate-notes` and the three archives plus `SHA256SUMS`
@@ -41,11 +41,32 @@ If anything fails before step 5 the version bump is reverted and nothing has
 been pushed. Release notes come from commit messages, so write them for a
 reader of the changelog.
 
+### In two halves
+
+The same process can be run as two commands, which is what CI does:
+
+```bash
+scripts/release.sh --build-only 0.2.0     # steps 1-4; needs no credentials
+scripts/release.sh --publish-only 0.2.0   # steps 5-7; needs only git and gh
+```
+
+`--build-only` leaves the checkout as it was. Next to the archives and
+`SHA256SUMS` it puts the bumped `Cargo.toml` and `Cargo.lock` in `dist/`, and
+`COMMIT`, the commit it built from. It looks for an existing tag but not for an
+existing GitHub release, which takes a login; `--publish-only` looks for both.
+
+`--publish-only` publishes the archives in `dist/` as they are and builds
+nothing. It refuses, before it changes anything outside the checkout, if
+`dist/` holds a file too many or too few, if it was built from another commit
+than `HEAD`, or if `SHA256SUMS` does not match the archives. It makes the
+version bump itself, without cargo, and refuses if the `Cargo.toml` and
+`Cargo.lock` in `dist/` are not byte for byte the same.
+
 ## Releasing from CI
 
-`.github/workflows/release.yml` runs this same script on a GitHub macOS
-runner, so a release does not need the maintainer's machine. It is started by
-hand and takes the version as input:
+`.github/workflows/release.yml` runs this same script on GitHub runners, so a
+release does not need the maintainer's machine. It is started by hand and
+takes the version as input:
 
 ```bash
 gh workflow run release.yml -f version=0.2.0                  # the real thing
@@ -53,12 +74,67 @@ gh workflow run release.yml -f version=0.2.0 -f dry_run=true  # checks + builds 
 ```
 
 It must be run from the default branch. The bump commit and tag are pushed as
-`github-actions[bot]`. The workflow adds nothing to the process: it installs
-the prerequisites above and calls `scripts/release.sh`, after the CI job has
-passed on all three systems. If a run fails after the tag was pushed, check out the tag and
-recover locally with `--assets-only` as described below. If the GitHub release
-was never created, create it first:
-`gh release create vX.Y.Z --verify-tag --title "wut vX.Y.Z" --generate-notes`.
+`github-actions[bot]`. The workflow adds nothing to the process. Once the CI
+job has passed on all three systems, two jobs run one half of the script each:
+
+| Job | Runs | Credentials |
+|-----|------|-------------|
+| `build` (macOS) | installs the prerequisites above, `--build-only` | none: a token that can only read, not kept in the checkout |
+| `publish` (Linux) | `--publish-only` on the build job's `dist/` | `contents: write` on this repo, and the tap's deploy key |
+
+They are apart because a build runs code from every dependency, and tools
+installed on the spot. Any of it could use a credential within its reach to
+push to `master` or rewrite the tap. So never give the build job a secret or
+write access, and never build, install tools or restore a cache in the publish
+job.
+
+A dry run is the build job alone. It refuses a version that is already tagged,
+like the real thing.
+
+### If a run fails
+
+First see whether the tag is out: `git ls-remote --tags origin vX.Y.Z` prints a
+line if it is. The error does not tell you: a rerun works on the commit the run
+started from, so it stops with `local master is behind origin/master — pull
+first` both when somebody else pushed and when the run itself pushed the bump.
+
+**The tag is not out:** nothing is published. If the cause was a passing one,
+`gh run rerun <id> --failed` picks up where it stopped; the publish job uses the
+archives already built, which are kept for 7 days. Two errors need more:
+
+- `local master is behind origin/master`: `master` has moved on since the run
+  started. Start a new run.
+- `dist/Cargo.lock is not this commit's Cargo.lock with only wut's version
+  changed` (or `Cargo.toml`): the build changed more than the version. Compare:
+  `gh run download <id> -n dist -D /tmp/dist`, then
+  `diff Cargo.lock /tmp/dist/Cargo.lock` at the commit in `/tmp/dist/COMMIT`. If
+  a newer cargo rewrote the lockfile, run `cargo update --workspace` with that
+  cargo, commit the result to `master` and start a new run. If you cannot
+  explain the difference, don't release: something in the build altered it.
+
+**The tag is out:** don't rerun, and don't start a new run for that version
+(`tag vX.Y.Z already exists`). What to do depends on what is missing:
+
+| Missing | Recover with |
+|---------|--------------|
+| the GitHub release | `gh release create vX.Y.Z --verify-tag --title "wut vX.Y.Z" --generate-notes`, then the next row for its assets |
+| some or all of its four assets | `git checkout vX.Y.Z`, then `scripts/release.sh --assets-only vX.Y.Z` (see below); it updates the formula too |
+| only the formula in the tap | `scripts/release.sh --tap-only vX.Y.Z` |
+
+### Rehearsing a change to the workflow
+
+A dry run never reaches the publish job; only a real release does. So after
+changing the workflow or the script:
+
+1. Dry-run the next version, then rerun all of it (`gh run rerun <id>`), to see
+   that the artifact can be uploaded a second time.
+2. `gh run download <id> -n dist -D /tmp/dist` should give seven files: three
+   archives, `SHA256SUMS`, `Cargo.toml`, `Cargo.lock` and `COMMIT`. In there,
+   `shasum -a 256 -c SHA256SUMS` should pass.
+3. Make the first real release a patch version and watch it. Afterwards
+   `git fetch && git show origin/master` should change two version lines and
+   nothing else, and the release's `SHA256SUMS` should be what the build job
+   printed.
 
 ## Homebrew tap
 
@@ -80,7 +156,7 @@ scripts/release.sh --tap-only v0.2.0
 ```
 
 Locally the push uses your normal git credentials for github.com. In CI the
-job token cannot write to another repo, so the workflow pushes over SSH with
+job token cannot write to another repo, so the publish job pushes over SSH with
 a write deploy key on the tap repo; its private half is the
 `TAP_DEPLOY_KEY` Actions secret on this repo. To rotate it:
 

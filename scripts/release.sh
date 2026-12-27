@@ -3,13 +3,15 @@
 #
 #   scripts/release.sh X.Y.Z                  bump, check, build, commit, tag, push, GitHub release
 #   scripts/release.sh --dry-run [X.Y.Z]      checks + builds + archives only; no git/gh writes
+#   scripts/release.sh --build-only X.Y.Z     first half: bump, checks, builds; leaves dist/ for --publish-only
+#   scripts/release.sh --publish-only X.Y.Z   second half: commit, tag, push and release what is in dist/
 #   scripts/release.sh --assets-only vX.Y.Z   rebuild + re-upload archives + SHA256SUMS to an existing release
 #   scripts/release.sh --tap-only vX.Y.Z      regenerate + push the Homebrew formula for an existing release
 #   --skip-checks                             skip fmt/clippy/test (any mode)
 set -euo pipefail
 
 case "${1:-}" in
-  -h | --help) sed -n '2,8p' "$0"; exit 0 ;;   # before the cd: $0 may be relative
+  -h | --help) sed -n '2,10p' "$0"; exit 0 ;;   # before the cd: $0 may be relative
 esac
 
 # --- Project config ---------------------------------------------------------
@@ -31,6 +33,9 @@ TARGETS=(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 # Published next to the archives; install.sh downloads it from the same
 # release and refuses to unpack an archive whose hash does not match.
 SUMS="SHA256SUMS"
+# What --build-only leaves in dist/ for --publish-only besides those: the
+# bumped manifest and lockfile, and the commit the archives were built from.
+HANDOVER=(Cargo.toml Cargo.lock COMMIT)
 
 # Archive names are load-bearing: install.sh reconstructs
 # <BINARY>-<tag>-<os>-<arch>.tar.gz to build its download URL.
@@ -137,6 +142,8 @@ RUBY
 # 1. Arguments
 # ---------------------------------------------------------------------------
 DRY_RUN=false
+BUILD_ONLY=false
+PUBLISH_ONLY=false
 ASSETS_ONLY=false
 TAP_ONLY=false
 SKIP_CHECKS=false
@@ -145,8 +152,10 @@ TAG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run)     DRY_RUN=true; shift ;;
-    --skip-checks) SKIP_CHECKS=true; shift ;;
+    --dry-run)      DRY_RUN=true; shift ;;
+    --build-only)   BUILD_ONLY=true; shift ;;
+    --publish-only) PUBLISH_ONLY=true; shift ;;
+    --skip-checks)  SKIP_CHECKS=true; shift ;;
     --assets-only)
       ASSETS_ONLY=true
       TAG="${2:-}"
@@ -164,6 +173,12 @@ while [[ $# -gt 0 ]]; do
       NEW_VERSION="$1"; shift ;;
   esac
 done
+
+if $BUILD_ONLY || $PUBLISH_ONLY; then
+  if $BUILD_ONLY && $PUBLISH_ONLY; then die "--build-only and --publish-only are the two halves; without either, both run"; fi
+  if $DRY_RUN || $ASSETS_ONLY || $TAP_ONLY; then die "--build-only and --publish-only cannot be combined with another mode"; fi
+  [[ -n "$NEW_VERSION" ]] || die "--build-only and --publish-only need the new version, e.g. 0.9.0"
+fi
 
 current_version() { grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/'; }
 
@@ -196,6 +211,8 @@ else
   step "Dry run at current version $(current_version)"
 fi
 $DRY_RUN && step "Dry-run mode: no commit/tag/push/release will happen"
+$BUILD_ONLY && step "Build-only mode: no commit/tag/push/release will happen"
+$PUBLISH_ONLY && step "Publish-only mode: publishing ${DIST}/ as it is, nothing is built"
 
 # ---------------------------------------------------------------------------
 # 2. Guards
@@ -203,7 +220,10 @@ $DRY_RUN && step "Dry-run mode: no commit/tag/push/release will happen"
 for f in "${LICENSE_FILES[@]}"; do
   [[ -f "$f" ]] || die "${f} is missing — it is packaged into every archive"
 done
-for cmd in cargo cargo-zigbuild zig gh git; do
+TOOLS=(cargo cargo-zigbuild zig gh git)
+if $BUILD_ONLY; then TOOLS=(cargo cargo-zigbuild zig git); fi
+if $PUBLISH_ONLY; then TOOLS=(gh git); fi
+for cmd in "${TOOLS[@]}"; do
   command -v "$cmd" >/dev/null 2>&1 || die "'${cmd}' not found on PATH — see scripts/README.md prerequisites"
 done
 if command -v sha256sum >/dev/null 2>&1; then
@@ -237,9 +257,28 @@ else
       || die "local ${DEFAULT_BRANCH} is behind origin/${DEFAULT_BRANCH} — pull first"
     git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null && die "tag ${TAG} already exists"
     git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1 && die "tag ${TAG} already exists on origin"
-    gh release view "$TAG" >/dev/null 2>&1 && die "GitHub release ${TAG} already exists"
-    gh auth status >/dev/null 2>&1 || die "gh is not authenticated — run: gh auth login"
+    if ! $BUILD_ONLY; then   # CI builds without credentials; --publish-only asks
+      gh release view "$TAG" >/dev/null 2>&1 && die "GitHub release ${TAG} already exists"
+      gh auth status >/dev/null 2>&1 || die "gh is not authenticated — run: gh auth login"
+    fi
   fi
+fi
+
+ARCHIVES=()
+for target in "${TARGETS[@]}"; do
+  ARCHIVES+=("${BINARY}-${TAG}-$(archive_suffix "$target").tar.gz")
+done
+
+# In CI, dist/ comes from a job that ran other people's code. Take nothing from
+# it but the expected files, built from this very commit.
+if $PUBLISH_ONLY; then
+  [[ -d "$DIST" ]] || die "no ${DIST}/ to publish — run: scripts/release.sh --build-only ${NEW_VERSION}"
+  [[ "$(find "$DIST" -mindepth 1 -type f | LC_ALL=C sort)" == \
+     "$(printf "${DIST}/%s\n" "${ARCHIVES[@]}" "$SUMS" "${HANDOVER[@]}" | LC_ALL=C sort)" \
+     && -z "$(find "$DIST" -mindepth 1 ! -type f)" ]] \
+    || die "${DIST}/ does not hold exactly what --build-only ${NEW_VERSION} leaves there"
+  [[ "$(cat "${DIST}/COMMIT")" == "$(git rev-parse HEAD)" ]] \
+    || die "${DIST}/ was built from another commit than HEAD — build it again"
 fi
 
 # ---------------------------------------------------------------------------
@@ -261,7 +300,17 @@ if [[ -n "$NEW_VERSION" ]]; then
   BUMPED=true
   perl -pi -e 'if (!$done && s/^version = "[^"]*"/version = "'"$NEW_VERSION"'"/) { $done = 1 }' Cargo.toml
   [[ "$(current_version)" == "$NEW_VERSION" ]] || die "failed to bump version in Cargo.toml"
-  cargo update --workspace -q
+  if $PUBLISH_ONLY; then
+    # No cargo here, and dist/ is not to be trusted with what gets committed:
+    # make the same bump, and hold what the build used against it.
+    perl -0pi -e 's/(\[\[package\]\]\nname = "'"$BINARY"'"\nversion = ")[^"]*"/${1}'"$NEW_VERSION"'"/' Cargo.lock
+    for f in Cargo.toml Cargo.lock; do
+      cmp -s "$f" "${DIST}/${f}" \
+        || die "${DIST}/${f} is not this commit's ${f} with only ${BINARY}'s version changed to ${NEW_VERSION}. Nothing was published. Compare the two before trying again: scripts/README.md, \"If a run fails\""
+    done
+  else
+    cargo update --workspace -q
+  fi
   CHANGED="$(git diff --name-only | sort | tr '\n' ' ')"
   [[ "$CHANGED" == "Cargo.lock Cargo.toml " || "$CHANGED" == "Cargo.toml " ]] \
     || die "bump touched unexpected files: ${CHANGED}"
@@ -270,7 +319,9 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Checks
 # ---------------------------------------------------------------------------
-if $SKIP_CHECKS; then
+if $PUBLISH_ONLY; then
+  step "Skipping checks and builds (--publish-only)"
+elif $SKIP_CHECKS; then
   step "Skipping fmt/clippy/test (--skip-checks)"
 else
   step "cargo fmt --check";  cargo fmt --all -- --check
@@ -281,35 +332,44 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Build + package
 # ---------------------------------------------------------------------------
-rm -rf "$DIST"
-mkdir -p "$DIST"
+if ! $PUBLISH_ONLY; then
+  rm -rf "$DIST"
+  mkdir -p "$DIST"
 
-ARCHIVES=()
-for target in "${TARGETS[@]}"; do
-  if [[ "$target" == *apple-darwin ]]; then
-    step "Building ${target} (native)"
-    cargo build --locked --release --target "$target"
-  else
-    step "Building ${target} (cargo zigbuild)"
-    cargo zigbuild --locked --release --target "$target"
-  fi
+  for target in "${TARGETS[@]}"; do
+    if [[ "$target" == *apple-darwin ]]; then
+      step "Building ${target} (native)"
+      cargo build --locked --release --target "$target"
+    else
+      step "Building ${target} (cargo zigbuild)"
+      cargo zigbuild --locked --release --target "$target"
+    fi
 
-  binary="target/${target}/release/${BINARY}"
-  [[ -f "$binary" ]] || die "binary not found at ${binary}"
-  archive="${BINARY}-${TAG}-$(archive_suffix "$target").tar.gz"
-  tar -czf "${DIST}/${archive}" -C "$(dirname "$binary")" "$(basename "$binary")" \
-    -C "$PWD" "${LICENSE_FILES[@]}"
-  ARCHIVES+=("$archive")
-  echo "    packaged ${DIST}/${archive}"
-done
+    binary="target/${target}/release/${BINARY}"
+    [[ -f "$binary" ]] || die "binary not found at ${binary}"
+    archive="${BINARY}-${TAG}-$(archive_suffix "$target").tar.gz"
+    tar -czf "${DIST}/${archive}" -C "$(dirname "$binary")" "$(basename "$binary")" \
+      -C "$PWD" "${LICENSE_FILES[@]}"
+    echo "    packaged ${DIST}/${archive}"
+  done
 
-# Bare file names (no dist/ prefix), so the file reads the same as it does
-# next to the downloaded release assets.
-step "Writing ${DIST}/${SUMS}"
-(cd "$DIST" && "${SHA256[@]}" "${ARCHIVES[@]}") > "${DIST}/${SUMS}"
-(cd "$DIST" && "${SHA256[@]}" -c "$SUMS" >/dev/null) || die "${DIST}/${SUMS} does not verify"
-[[ "$(wc -l < "${DIST}/${SUMS}" | tr -d ' ')" == "${#TARGETS[@]}" ]] \
-  || die "${DIST}/${SUMS} does not list exactly ${#TARGETS[@]} archives"
+  # Bare file names (no dist/ prefix), so the file reads the same as it does
+  # next to the downloaded release assets.
+  step "Writing ${DIST}/${SUMS}"
+  (cd "$DIST" && "${SHA256[@]}" "${ARCHIVES[@]}") > "${DIST}/${SUMS}"
+fi
+# Compared rather than checked with -c, which passes over an archive that the
+# file does not list.
+[[ "$(cd "$DIST" && "${SHA256[@]}" "${ARCHIVES[@]}")" == "$(cat "${DIST}/${SUMS}")" ]] \
+  || die "${DIST}/${SUMS} does not describe the archives next to it"
+
+if $BUILD_ONLY; then
+  cp Cargo.toml Cargo.lock "$DIST/"
+  git rev-parse HEAD > "${DIST}/COMMIT"
+  step "Build complete. To publish ${DIST}/: scripts/release.sh --publish-only ${NEW_VERSION}"
+  cat "${DIST}/${SUMS}"
+  exit 0
+fi
 
 if $DRY_RUN; then
   step "Dry run complete. Archives and ${SUMS} in ${DIST}/:"

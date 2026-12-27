@@ -1,16 +1,19 @@
 name: Release
 
-# Runs scripts/release.sh on a runner instead of the maintainer's Mac. The
+# Runs scripts/release.sh on runners instead of the maintainer's Mac. The
 # script is still the whole process (bump, checks, build, commit, tag, push,
 # GitHub release, Homebrew formula); this workflow only provides the
-# toolchain and credentials.
+# toolchain and credentials, and never both in one job. Building runs other
+# people's code (build scripts, proc macros, tools installed on the spot), so
+# the build job cannot write to any repository; the publish job can, and runs
+# only the script's second half, git and gh.
 #
 # Start it by hand: Actions -> Release -> Run workflow, or
 #   gh workflow run release.yml -f version=X.Y.Z [-f dry_run=true]
 #
-# Cost: this is the one job that uses a macOS runner, because the
-# darwin-arm64 binary is built natively and the script cross-builds Linux
-# from there with zig, exactly as it does locally. It only runs when a
+# Cost: the build job uses a macOS runner, because the darwin-arm64 binary is
+# built natively and the script cross-builds Linux from there with zig,
+# exactly as it does locally. It only runs when a
 # release is cut. Free while the repo is public; on a private repo macOS
 # minutes are billed at a multiple, so expect each release to use a
 # noticeable slice of the monthly allowance.
@@ -28,7 +31,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 # Never two releases at once, and never cancel one halfway through a push.
 concurrency:
@@ -36,28 +39,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The release job tests on macOS only; this covers the Linux collector, on
+  # The build job tests on macOS only; this covers the Linux collector, on
   # both architectures, before anything ships.
   check:
     uses: ./.github/workflows/ci.yml
 
-  release:
-    name: release
+  # No credentials here: no secrets, a token that can only read, and none left
+  # in the checkout. Keep it that way.
+  build:
+    name: build
     needs: check
     # release.sh refuses to run off the default branch; fail early and clearly.
     if: github.ref == 'refs/heads/master'
     runs-on: macos-latest
     timeout-minutes: 45
-    env:
-      VERSION: ${{ inputs.version }}
-      DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full history and tags: the script checks for an existing tag, and
-          # --generate-notes needs the previous one. Credentials stay
-          # persisted because the script pushes the bump and tag.
+          # Full history and tags: the script checks for an existing tag.
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
@@ -69,6 +70,44 @@ jobs:
       - name: Install zig and cargo-zigbuild
         run: brew install zig cargo-zigbuild
 
+      - name: Check and build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: scripts/release.sh --build-only "$VERSION"
+
+      # The archives, SHA256SUMS and the version bump. Kept for a while so that
+      # a failed publish job can be run again without building again.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Has the credentials, so it must not run cargo, install tools or restore a
+  # cache. The script takes from dist/ only what it expects to find there.
+  publish:
+    name: publish
+    needs: build
+    if: github.ref == 'refs/heads/master' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history and tags: the script checks for an existing tag, and
+          # --generate-notes needs the previous one. Credentials stay
+          # persisted because the script pushes the bump and tag.
+          fetch-depth: 0
+
+      # Into dist/, never over the checkout: that holds the script run below.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
       - name: Configure git identity
         run: |
           git config user.name "github-actions[bot]"
@@ -79,7 +118,6 @@ jobs:
       # that repo; its private half is the TAP_DEPLOY_KEY secret. The host
       # key is GitHub's published ed25519 key (api.github.com/meta).
       - name: Load Homebrew tap deploy key
-        if: ${{ !inputs.dry_run }}
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
         run: |
@@ -91,12 +129,8 @@ jobs:
           echo "TAP_REMOTE=git@github.com:terrabyteian/homebrew-tap.git" >> "$GITHUB_ENV"
           echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/tap_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/tap_known_hosts" >> "$GITHUB_ENV"
 
-      - name: Run scripts/release.sh
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            scripts/release.sh --dry-run "$VERSION"
-          else
-            scripts/release.sh "$VERSION"
-          fi
+          VERSION: ${{ inputs.version }}
+        run: scripts/release.sh --publish-only "$VERSION"
