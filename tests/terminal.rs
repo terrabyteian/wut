@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 const WUT: &str = env!("CARGO_BIN_EXE_wut");
 const LEAVE: &str = "\x1b[?1049l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
+const MARK_PASTE: &str = "\x1b[?2004h";
+const DO_NOT_MARK_PASTE: &str = "\x1b[?2004l";
 
 /// wut in a terminal of its own.
 struct Terminal {
@@ -32,6 +34,19 @@ fn settings(fd: &OwnedFd) -> libc::termios {
         assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
         t
     }
+}
+
+/// A new size for the terminal that this is our end of.
+fn resize(ours: &File, cols: u16) {
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the pointer is to a local.
+    let rc = unsafe { libc::ioctl(ours.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const size) };
+    assert_eq!(rc, 0);
 }
 
 /// Waits for something to read, but never long.
@@ -145,6 +160,28 @@ impl Terminal {
         self.seen.clear();
     }
 
+    /// Waits until this is on the screen. Only cells that change are written, so what
+    /// came about over several frames never arrives in one piece. In another size, all
+    /// of the screen is written again.
+    #[track_caller]
+    fn wait_to_see(&mut self, what: &str) {
+        let end = Instant::now() + Duration::from_secs(15);
+        self.seen.clear();
+        for cols in [131, 130].into_iter().cycle() {
+            assert!(Instant::now() < end, "no {what:?} in {:?}", self.seen);
+            resize(&self.keys, cols);
+            let next = Instant::now() + Duration::from_millis(500);
+            let left = || next.saturating_duration_since(Instant::now());
+            while let Ok(bytes) = self.screen.recv_timeout(left()) {
+                self.seen.push_str(&String::from_utf8_lossy(&bytes));
+                if self.seen.contains(what) {
+                    self.seen.clear();
+                    return;
+                }
+            }
+        }
+    }
+
     fn press(&mut self, keys: &str) {
         (&*self.keys).write_all(keys.as_bytes()).unwrap();
     }
@@ -176,7 +213,9 @@ impl Terminal {
         while let Ok(bytes) = self.screen.recv_timeout(Duration::from_millis(200)) {
             self.seen.push_str(&String::from_utf8_lossy(&bytes));
         }
-        assert!(self.seen.contains(LEAVE) && self.seen.contains(SHOW_CURSOR));
+        for undone in [LEAVE, SHOW_CURSOR, DO_NOT_MARK_PASTE] {
+            assert!(self.seen.contains(undone), "no {undone:?}");
+        }
         let after = settings(&self.user);
         assert_eq!(after.c_lflag, self.before.c_lflag);
         assert_eq!(after.c_iflag, self.before.c_iflag);
@@ -187,6 +226,16 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Gone with the test, however that ends.
+struct Bystander(Child);
+
+impl Drop for Bystander {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -204,6 +253,43 @@ fn keys_switch_panes_and_quit() {
     t.press("t");
     t.wait_for("Most memory");
     t.press("q");
+    t.gives_the_terminal_back();
+}
+
+#[test]
+fn a_question_is_seen_before_it_is_answered() {
+    // A process of our own, with an argument that nobody else's has.
+    let name = format!("4000.{}", std::process::id());
+    let mut command = Command::new("/bin/sleep");
+    let mut other = Bystander(command.arg(&name).stdout(Stdio::null()).spawn().unwrap());
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_for("GB"); // the first sample, and the process is in it
+    t.press(&format!("/{name}\r"));
+    t.wait_to_see(&format!("“{name}”")); // from here on, there is nobody else to stop
+
+    // As text arrives that was typed ahead, or pasted into a terminal that does not say so.
+    t.press("jxy");
+    t.wait_to_see(&format!("(pid {})", other.0.id()));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(other.0.try_wait().unwrap(), None, "stopped without asking");
+
+    // The question is still there, and now it takes an answer.
+    t.press("y");
+    t.wait_to_see("asked");
+    let status = other.0.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    t.press("q");
+    t.gives_the_terminal_back();
+}
+
+#[test]
+fn pasted_text_is_not_taken_for_keys() {
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_for(MARK_PASTE);
+    t.press("\x1b[200~q\x1b[201~");
+    t.press("/\x1b[200~nobody\r\n\x1b[201~");
+    t.wait_to_see("“nobody”");
+    t.press("\rq");
     t.gives_the_terminal_back();
 }
 

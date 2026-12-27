@@ -28,7 +28,8 @@ use sys::{Collector, Sample, Sensors, Thermometer};
 enum Msg {
     Sample(Box<Sample>, u64),
     Sensors(Sensors),
-    Input(Event),
+    /// And when it was read, which can be long before anybody gets to it.
+    Input(Event, Instant),
     Failed(String),
 }
 
@@ -83,7 +84,7 @@ fn main() -> Result<()> {
     }
     std::thread::spawn(move || {
         while let Ok(e) = crossterm::event::read() {
-            if tx.send(Msg::Input(e)).is_err() {
+            if tx.send(Msg::Input(e, Instant::now())).is_err() {
                 return;
             }
         }
@@ -158,6 +159,24 @@ fn feel(tx: Sender<Msg>, mut seen: bool) -> Sender<bool> {
     tell
 }
 
+fn draw(screen: &mut Screen, app: &mut App) -> Result<()> {
+    screen.draw(|f| ui::draw(f, app))?;
+    app.drawn(Instant::now());
+    Ok(())
+}
+
+/// What an event asks for, or nothing if it changes nothing. `read` is when it was read:
+/// by the time it is handled, a question may have been up for long enough.
+fn input(app: &mut App, event: Event, read: Instant) -> Option<Action> {
+    match event {
+        Event::Key(k) if k.kind != KeyEventKind::Release => return Some(app.key(k, read)),
+        Event::Paste(text) => app.paste(&text),
+        Event::Resize(..) => {}
+        _ => return None,
+    }
+    Some(Action::None)
+}
+
 fn run(
     screen: &mut Screen,
     mut app: App,
@@ -166,7 +185,7 @@ fn run(
     pace: &Sender<u64>,
     seen: &Sender<bool>,
 ) -> Result<()> {
-    screen.draw(|f| ui::draw(f, &mut app))?;
+    draw(screen, &mut app)?;
     while !STOP.load(Ordering::Relaxed) {
         let mut next = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(m) => Some(m),
@@ -184,13 +203,14 @@ fn run(
                 }
                 Msg::Sensors(s) => model.sensors(s), // drawn with the next sample
                 Msg::Failed(e) => bail!(e),
-                Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                Msg::Input(event, read) => {
                     let pane = app.pane;
-                    let action = app.key(k);
+                    let action = input(&mut app, event, read);
                     if app.pane != pane {
                         let _ = seen.send(app.pane == Pane::Heat);
                     }
-                    match action {
+                    redraw |= action.is_some();
+                    match action.unwrap_or(Action::None) {
                         Action::None => {}
                         Action::Quit => return Ok(()),
                         Action::Interval(ms) => {
@@ -207,15 +227,12 @@ fn run(
                         Action::ForgetExtremes => app.view.heat = model.forget_extremes(),
                         Action::Suspend => screen.suspend()?,
                     }
-                    redraw = true;
                 }
-                Msg::Input(Event::Resize(..)) => redraw = true,
-                Msg::Input(_) => {}
             }
             next = rx.try_recv().ok();
         }
         if redraw {
-            screen.draw(|f| ui::draw(f, &mut app))?;
+            draw(screen, &mut app)?;
         }
     }
     Ok(())
@@ -419,6 +436,29 @@ mod tests {
         ] {
             assert!(t.lines().any(|l| l == line), "no {line:?} in\n{t}");
         }
+    }
+
+    #[test]
+    fn a_key_counts_from_when_it_was_read() {
+        use crossterm::event::KeyCode;
+        let key = |c| Event::Key(KeyCode::Char(c).into());
+        let ms = Duration::from_millis;
+        let mut app = App::new(app::tests::host(), 250);
+        app.update(
+            View::of(vec![app::tests::proc(10, "x", 0.5, 1)]),
+            Instant::now(),
+        );
+        // The question has been up for a long time by now, but not when `y` was pressed.
+        let drawn = Instant::now() - ms(5000);
+        input(&mut app, key('j'), drawn);
+        input(&mut app, key('x'), drawn);
+        ui::tests::screen(&mut app, 80, 24);
+        app.drawn(drawn);
+        let early = input(&mut app, key('y'), drawn + ms(100));
+        assert_eq!(early, Some(Action::None));
+        let answer = input(&mut app, key('y'), drawn + ms(1000));
+        assert!(matches!(answer, Some(Action::Signal { .. })));
+        assert_eq!(input(&mut app, Event::FocusGained, drawn), None);
     }
 
     #[test]

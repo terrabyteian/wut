@@ -514,7 +514,7 @@ mod tests {
     }
 
     fn press(a: &mut App, code: KeyCode) {
-        a.key(KeyEvent::new(code, KeyModifiers::NONE));
+        a.key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now());
     }
 
     #[test]
