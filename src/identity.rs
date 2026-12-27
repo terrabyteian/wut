@@ -16,6 +16,9 @@ pub struct Identity {
     /// Its arguments.
     pub detail: Arc<str>,
     pub path: String,
+    /// What tells it from another program of the same name, see `place`. As the system
+    /// gave it, so not for the screen. Empty if that is not known.
+    pub place: Vec<u8>,
     pub user: Arc<str>,
     pub ppid: i32,
 }
@@ -60,7 +63,7 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
         (None, Some(app)) => app.to_string(),
         (None, None) => raw
             .responsible
-            .filter(|_| raw.path.contains(".xpc/"))
+            .filter(|_| serves(raw.path.as_bytes()))
             .and_then(app_bundle)
             .map_or_else(|| program.to_string(), str::to_string),
     };
@@ -84,13 +87,72 @@ pub fn describe(raw: &Raw) -> (String, String, String) {
     )
 }
 
+/// Where the program at `path` is: its app, or its file if it is not part of one. Helpers
+/// are where their app is.
+pub fn place(path: &[u8], responsible: Option<&[u8]>) -> Vec<u8> {
+    let app = |path: &'_ [u8]| app_end(path).map(|end| path[..end + ".app".len()].to_vec());
+    let served = || responsible.filter(|_| serves(path)).and_then(app);
+    app(path).or_else(served).unwrap_or_else(|| path.to_vec())
+}
+
+/// Whether this is a service of macOS that works for an app. Anybody can name a folder
+/// like one, so only those count that nobody can put there. An app's own are inside it.
+fn serves(path: &[u8]) -> bool {
+    path.starts_with(b"/System/")
+        && !path.starts_with(b"/System/Volumes/Data/")
+        && path.windows(5).any(|w| w == b".xpc/")
+}
+
+/// A path for the screen, another one for every other file: what cannot be seen is spelled
+/// out. A backslash is doubled where it could be read as the start of that. Letters that
+/// look the same stay as they are.
+pub fn printable(path: &[u8]) -> String {
+    let double = |out: &mut String| {
+        let before = out.trim_end_matches('\\').len();
+        out.extend(std::iter::repeat_n('\\', out.len() - before));
+    };
+    let mut out = String::with_capacity(path.len());
+    for part in path.utf8_chunks() {
+        for c in part.valid().chars() {
+            let spell = is_unseen(c);
+            if spell || matches!(c, 'u' | 'x') {
+                double(&mut out);
+            }
+            match spell {
+                true => out.extend(c.escape_unicode()),
+                false => out.push(c),
+            }
+        }
+        for b in part.invalid() {
+            double(&mut out);
+            out += &format!("\\x{b:02x}");
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+        double(&mut out);
+        out.extend(' '.escape_unicode());
+    }
+    out
+}
+
+/// What takes no room on the screen, or looks like a space and is none.
+fn is_unseen(c: char) -> bool {
+    let empty =
+        matches!(c, '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
+    is_hidden(c) || empty || (c.is_whitespace() && c != ' ')
+}
+
 /// Anybody can name a process or a file, so no name reaches the terminal without
 /// this. Besides escape sequences it takes out what reverses the text around it.
 pub fn clean(s: &str) -> String {
-    let turns = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    s.chars()
-        .filter(|&c| !c.is_control() && !turns(c))
-        .collect()
+    s.chars().filter(|&c| !is_hidden(c)).collect()
+}
+
+fn is_hidden(c: char) -> bool {
+    let turns =
+        matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    c.is_control() || turns
 }
 
 fn shorten_home(s: &str, home: &str) -> String {
@@ -142,11 +204,14 @@ fn own_name(comm: &str, exe: &str, argv0: &str) -> String {
 /// Outermost `.app`, so helpers nested inside an app count towards it.
 /// Developer tools shipped inside Xcode are programs, not "Xcode".
 fn app_bundle(path: &str) -> Option<&str> {
-    let end = path.find(".app/")?;
-    if path[end..].starts_with(".app/Contents/Developer/") {
-        return None;
-    }
-    path[..end].rsplit('/').next()
+    path[..app_end(path.as_bytes())?].rsplit('/').next()
+}
+
+/// Where the name of the app ends, before the `.app`.
+fn app_end(path: &[u8]) -> Option<usize> {
+    let end = path.windows(5).position(|w| w == b".app/")?;
+    let tool = path[end..].starts_with(b".app/Contents/Developer/");
+    (!tool).then_some(end)
 }
 
 fn is_interpreter(name: &str) -> bool {
@@ -271,6 +336,80 @@ mod tests {
             who("cargo", "/usr/bin/cargo", &["cargo"], Some(safari)).0,
             "cargo"
         );
+    }
+
+    /// Like one that hides in the row of an app, to be taken for it.
+    #[test]
+    fn a_service_of_somebody_else_is_not_part_of_the_app_it_was_started_by() {
+        let t3 = "/Applications/T3.app/Contents/MacOS/T3";
+        for path in [
+            "/tmp/Zx.xpc/Contents/MacOS/Zx",
+            "/System/Volumes/Data/tmp/Zx.xpc/Contents/MacOS/Zx",
+            "/tmp/System/Zx.xpc/Contents/MacOS/Zx",
+        ] {
+            assert_eq!(who("Zx", path, &[], Some(t3)).0, "Zx", "{path}");
+            assert_eq!(place(path.as_bytes(), Some(t3.as_bytes())), path.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_place_is_the_app_or_the_file() {
+        let chrome = "/Applications/Google Chrome.app";
+        let main = format!("{chrome}/Contents/MacOS/Google Chrome");
+        let helper = format!(
+            "{chrome}/Contents/Frameworks/X.framework/Helpers/Helper.app/Contents/MacOS/Helper"
+        );
+        let web = "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+        let git = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+        for (path, responsible, want) in [
+            (&*main, None, chrome),
+            (&*helper, None, chrome),
+            // Its own app comes before the one that started it.
+            (&*helper, Some("/x/Other.app/Contents/MacOS/Other"), chrome),
+            (web, Some(&*main), chrome),
+            (web, Some("/usr/bin/tool"), web),
+            (web, None, web),
+            // A shell is not where the terminal that started it is.
+            ("/bin/zsh", Some(&*main), "/bin/zsh"),
+            (git, None, git),
+            ("", None, ""),
+        ] {
+            let got = place(path.as_bytes(), responsible.map(str::as_bytes));
+            assert_eq!(got, want.as_bytes());
+        }
+    }
+
+    /// Two files are two files, also when their names look the same or are no text.
+    #[test]
+    fn a_place_on_the_screen_is_told_from_every_other() {
+        let all: [(&[u8], &str); 18] = [
+            (b"/x/Zctl", "/x/Zctl"),
+            ("/x/Zctl\u{200e}".as_bytes(), r"/x/Zctl\u{200e}"),
+            (b"/x\x01/Zctl", r"/x\u{1}/Zctl"),
+            (b"/x/\xff/Zctl", r"/x/\xff/Zctl"),
+            (b"/x/\xfe/Zctl", r"/x/\xfe/Zctl"),
+            // They are named what the ones above are shown as.
+            (br"/x/Zctl\u{200e}", r"/x/Zctl\\u{200e}"),
+            (br"/x/\xff/Zctl", r"/x/\\xff/Zctl"),
+            (br"/x/Zctl\\u{200e}", r"/x/Zctl\\\\u{200e}"),
+            ("/x/Zctl\\\u{200e}".as_bytes(), r"/x/Zctl\\\u{200e}"),
+            (b"/x/\\\xff/Zctl", r"/x/\\\xff/Zctl"),
+            ("/x/Z\u{200b}ctl".as_bytes(), r"/x/Z\u{200b}ctl"),
+            ("/x/Z\u{200d}ctl".as_bytes(), r"/x/Z\u{200d}ctl"),
+            ("/x/Z\u{feff}ctl".as_bytes(), r"/x/Z\u{feff}ctl"),
+            ("/x/Z\u{ad}ctl".as_bytes(), r"/x/Z\u{ad}ctl"),
+            ("/x y/Zctl".as_bytes(), "/x y/Zctl"),
+            ("/x\u{a0}y/Zctl".as_bytes(), r"/x\u{a0}y/Zctl"),
+            (b"/x/Zctl ", r"/x/Zctl\u{20}"),
+            // Nothing to mistake it for.
+            (br"/x\y/Zctl\", r"/x\y/Zctl\"),
+        ];
+        for (path, text) in all {
+            assert_eq!(printable(path), text);
+            assert_eq!(clean(text), text);
+        }
+        let told: std::collections::HashSet<_> = all.iter().map(|a| a.1).collect();
+        assert_eq!(told.len(), all.len());
     }
 
     #[test]

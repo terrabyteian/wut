@@ -37,6 +37,13 @@ wut --once                 # one plain-text report, for scripts
 - The top line is the answer in words: what is under strain, and because of whom.
 - One row per *app*. Chrome's forty helpers are one row; `enter` opens it.
   Scripts are named after what they run (`node vite`, not `node`).
+- `≠` after the number of processes: programs of the same name in different places share
+  the row, like two copies of an app or two versions side by side. An app and its helpers
+  are in one place. A script is where its interpreter is, so two `node server.js` are not
+  told apart, nor are containers with different programs at the same path. A process whose
+  place the system does not tell sets no mark.
+- In a wide window there is a column for the user: that of the busiest process in the row,
+  and `+2` after it means two more.
 - Memory and disk have their own rankings beside the CPU table (or below it
   in a narrow window), so there is no need to re-sort to see them.
 - It fits a phone held upright, or a small pane, from 30×6. Where there is height
@@ -48,7 +55,7 @@ wut --once                 # one plain-text report, for scripts
 | --- | --- |
 | `↑` `↓` | select; rows hold still while you choose |
 | `enter` | open or close an app |
-| `x` | stop the selection, after asking; the answer counts once the question has been up for half a second |
+| `x` | stop the selection, after asking; if that is several users or places, the question says so, and lists them where there is room; the answer counts once the question has been up for half a second |
 | `/` | filter by name, arguments, user or pid |
 | `c` `g` `m` `d` | rank by CPU, GPU, memory, disk |
 | `a` | one row per app, or per process |

@@ -20,7 +20,7 @@ use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
-use crate::identity::{basename, clean, describe, Raw};
+use crate::identity::{basename, clean, describe, place, Raw};
 
 /// A process keeps its pid and start time across `exec`, so an identity cached
 /// forever can go stale.
@@ -38,6 +38,8 @@ const PF_EXITING: u64 = 0x4;
 struct Known {
     key: ProcKey,
     comm: String,
+    /// As in `Stat`.
+    stack: u64,
     identity: Arc<Identity>,
     read_at: Nanos,
     /// The first read can land between `fork` and `exec`, so it is repeated.
@@ -257,7 +259,8 @@ impl Collector {
             let known = all.get_mut(&pid).filter(|k| k.key == key);
             let (known, same) = match known {
                 Some(known) => {
-                    let same = known.comm == stat.comm;
+                    let moved = stat.stack != 0 && known.stack != stat.stack;
+                    let same = known.comm == stat.comm && !moved;
                     if !same || !known.confirmed || now - known.read_at >= REIDENTIFY {
                         // Once per process, so the first batch does not stay in
                         // step and land on a single sample every time.
@@ -270,6 +273,7 @@ impl Collector {
                         known.read_at = now - ahead;
                         known.confirmed = same;
                         known.comm = stat.comm.to_string();
+                        known.stack = stat.stack;
                     }
                     (known, same)
                 }
@@ -277,6 +281,7 @@ impl Collector {
                     let known = Known {
                         key,
                         comm: stat.comm.to_string(),
+                        stack: stat.stack,
                         identity: Arc::new(self.identity(pid, &stat)),
                         read_at: now,
                         confirmed: false,
@@ -356,19 +361,8 @@ impl Collector {
         let args = arguments(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default());
         // The link is only readable for our own processes; a full path in
         // argv[0] is the next best thing.
-        let path = fs::read_link(format!("/proc/{pid}/exe"))
-            .map(|p| {
-                p.to_string_lossy()
-                    .trim_end_matches(" (deleted)")
-                    .to_string()
-            })
-            .ok()
-            .or_else(|| {
-                args.first()
-                    .filter(|a| a.starts_with('/') && !a.starts_with("/proc/"))
-                    .cloned()
-            })
-            .unwrap_or_default();
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let (path, place) = whereabouts(exe, &args);
         // One binary that is many programs says nothing about which one it is.
         let program = Some(basename(&path))
             .filter(|p| !p.is_empty() && !["busybox", "toybox", "coreutils"].contains(p));
@@ -385,6 +379,7 @@ impl Collector {
             name: name.into(),
             detail: detail.into(),
             path: clean(&path),
+            place,
             user,
             ppid: stat.ppid,
         }
@@ -480,6 +475,26 @@ fn slurp<'a>(path: &CStr, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     whole.then_some(&buf[..len])
 }
 
+/// The path of a program, and its place if that is certain: a program can call itself
+/// anything in its arguments. That will do for a name, but says nothing about where it is.
+/// A folder named `x.app` counts as an app here too, so all that is in it is in one place.
+fn whereabouts(exe: Option<PathBuf>, args: &[String]) -> (String, Vec<u8>) {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(exe) = exe else {
+        let says = args
+            .first()
+            .filter(|a| a.starts_with('/') && !a.starts_with("/proc/"));
+        return (says.cloned().unwrap_or_default(), Vec::new());
+    };
+    let file = exe.as_os_str().as_bytes();
+    // A file can really be named so, and then counts as the one without.
+    let file = file.strip_suffix(b" (deleted)").unwrap_or(file);
+    (
+        String::from_utf8_lossy(file).into_owned(),
+        place(file, None),
+    )
+}
+
 /// Every argument ends in a NUL, except in a program that wrote its own title there.
 fn arguments(cmdline: &[u8]) -> Vec<String> {
     if cmdline.is_empty() {
@@ -504,6 +519,9 @@ struct Stat<'a> {
     threads: u64,
     /// Clock ticks after boot.
     start: u64,
+    /// Where its stack begins, which is somewhere else after every `exec`. 0 if that is
+    /// not for us to know.
+    stack: u64,
 }
 
 impl<'a> Stat<'a> {
@@ -526,6 +544,7 @@ impl<'a> Stat<'a> {
             cpu: n(14)? + n(15)?,
             threads: n(20)?,
             start: n(22)?,
+            stack: n(28).unwrap_or(0),
         })
     }
     /// A zombie, or about to be one. A program can go on without its main thread, and
@@ -988,6 +1007,64 @@ mod tests {
         assert_eq!(arguments(b"sh\0-c\0\0"), ["sh", "-c", ""]);
         assert_eq!(arguments(b"nginx: worker"), ["nginx: worker"]);
         assert!(arguments(b"").is_empty());
+    }
+
+    #[test]
+    fn what_a_program_calls_itself_is_not_where_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let args = ["/opt/x/svc".to_string()];
+        let exe = |p: &[u8]| Some(PathBuf::from(std::ffi::OsStr::from_bytes(p)));
+        let at = |path: &str, place: &[u8]| (path.to_string(), place.to_vec());
+        assert_eq!(whereabouts(None, &args), at("/opt/x/svc", b""));
+        assert_eq!(whereabouts(None, &[]), at("", b""));
+        let real = exe(b"/usr/bin/svc (deleted)");
+        assert_eq!(
+            whereabouts(real, &args),
+            at("/usr/bin/svc", b"/usr/bin/svc")
+        );
+        // Two folders whose names are no text are still two.
+        let real = exe(b"/n/\xff/svc");
+        let (path, place) = whereabouts(real, &args);
+        assert_eq!((&*path, &*place), ("/n/\u{fffd}/svc", &b"/n/\xff/svc"[..]));
+    }
+
+    /// Its name is the same after that, but it is another program.
+    #[test]
+    fn an_exec_of_another_program_of_the_same_name_is_noticed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dirs = ["one", "two"].map(|d| {
+            let dir = std::env::temp_dir().join(format!("wut-{}/{d}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            crate::sys::tests::copy_program(Path::new("/bin/sh"), &dir.join("zsh-like"));
+            dir.join("zsh-like")
+        });
+        let script = format!("read x; exec {} -c 'read y; :'", dirs[1].display());
+        let mut child = std::process::Command::new(&dirs[0])
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut c = Collector::new().unwrap();
+        let mut place = || {
+            let s = c.sample().unwrap();
+            let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+            p.identity.place.clone()
+        };
+        let bytes = |p: &PathBuf| p.as_os_str().as_bytes().to_vec();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(place(), bytes(&dirs[0]));
+        }
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"\n").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while place() != bytes(&dirs[1]) {
+            assert!(Instant::now() < end, "it was not noticed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(dirs[0].parent().unwrap().parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! that have no limit use other colors.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Instant, SystemTime};
 
 use ratatui::buffer::Buffer;
@@ -17,9 +18,11 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget};
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, Pane, Row, Sort, IDLE};
+use crate::fast::Map;
 use crate::format::{bytes, decimal, duration, percent};
 use crate::heat::degrees;
 use crate::model::{Group, Tone};
+use crate::origin::Mix;
 use crate::screen::{columns, put};
 use crate::sys::{Pressure, WORDS};
 
@@ -198,7 +201,7 @@ pub fn draw(f: &mut Buffer, app: &mut App) {
     if app.help {
         draw_help(f, app);
     } else if app.confirm.is_some() {
-        draw_confirm(f, app);
+        draw_confirm(f, app, keys.len());
     }
 }
 
@@ -244,6 +247,172 @@ fn fit(s: &str, room: usize) -> String {
     }
     out.extend(std::iter::repeat_n(' ', room.saturating_sub(used)));
     out
+}
+
+/// The same without the spaces.
+fn cut(s: &str, room: usize) -> String {
+    fit(s, room).trim_end().to_string()
+}
+
+/// Cuts in the middle: a name often ends in what makes the difference.
+fn cut_inside(s: &str, room: usize) -> String {
+    if columns(s) <= room {
+        return s.to_string();
+    }
+    let head = cut(s, room.div_ceil(2));
+    let mut left = room - columns(&head);
+    let tail = s.char_indices().rev().take_while(|(_, c)| {
+        let w = c.width().unwrap_or(0);
+        let fits = w <= left;
+        left = left.saturating_sub(w);
+        fits
+    });
+    let from = tail.last().map_or(s.len(), |(at, _)| at);
+    head + &s[from..]
+}
+
+/// The same, but `part` stays in sight, with as much of what is around it as there is
+/// room for.
+fn cut_around(s: &str, part: &Range<usize>, room: usize) -> String {
+    if columns(s) <= room {
+        return s.to_string();
+    }
+    let dots = |out: bool| if out { "…" } else { "" };
+    let (mut from, mut to) = (part.start, part.end);
+    let left = room.saturating_sub((from > 0) as usize + (to < s.len()) as usize);
+    let middle = cut_inside(&s[from..to], left);
+    if middle.len() < to - from {
+        return [dots(from > 0), &middle, dots(to < s.len())].concat();
+    }
+    let text = |from, to| [dots(from > 0), &s[from..to], dots(to < s.len())].concat();
+    loop {
+        let before = s[..from].char_indices().next_back().map_or(0, |(at, _)| at);
+        let after = to + s[to..].chars().next().map_or(0, char::len_utf8);
+        let old = (from, to);
+        if columns(&text(before, to)) <= room {
+            from = before;
+        }
+        if columns(&text(from, after)) <= room {
+            to = after;
+        }
+        if old == (from, to) {
+            return text(from, to);
+        }
+    }
+}
+
+/// How paths go on after the same folders.
+struct Next<'a> {
+    first: &'a str,
+    several: bool,
+    /// One of them ends here.
+    end: bool,
+    /// What the names have in common, at their start and at their end.
+    same: (usize, usize),
+}
+
+/// A folder of a path, and the part of its name that tells the path from the others.
+type Folder<'a> = (&'a str, Option<Range<usize>>);
+
+/// What tells each path from the others: the folders where several go on differently from
+/// the same place, or where one ends and others go on.
+fn differences<'a>(paths: &[&'a str]) -> Vec<Vec<Folder<'a>>> {
+    let mut next: Map<Option<&str>, Next> = Map::default();
+    // Each folder with the path before it, and with the path up to its end.
+    let folders = |path: &'a str| {
+        let mut at = 0;
+        path.split('/').map(move |name| {
+            let before = (at > 0).then(|| &path[..at - 1]);
+            at += name.len() + 1;
+            (before, name, Some(&path[..at - 1]))
+        })
+    };
+    for path in paths {
+        for (before, name, with) in folders(path).chain([(Some(*path), "", None)]) {
+            let n = next.entry(before).or_insert(Next {
+                first: name,
+                several: false,
+                end: false,
+                same: (name.len(), name.len()),
+            });
+            n.end |= with.is_none();
+            if n.first != name {
+                let start = n.first.chars().zip(name.chars());
+                let end = n.first.chars().rev().zip(name.chars().rev());
+                let same = |(a, b): &(char, char)| a == b;
+                let len = |(c, _): (char, char)| c.len_utf8();
+                let start = start.take_while(same).map(len).sum();
+                let end = end.take_while(same).map(len).sum();
+                n.several = true;
+                n.same = (n.same.0.min(start), n.same.1.min(end));
+            }
+        }
+    }
+    let tells = |(before, name, with): (_, &'a str, _)| {
+        let Next { several, same, .. } = next[&before];
+        let part = same.0..same.0.max(name.len() - same.1);
+        // The name alone says nothing if another path has it too, but that it is there does.
+        let ends = next[&with].end && next[&with].several;
+        let part = several.then_some(part);
+        (name, part.or(ends.then_some(0..0)))
+    };
+    paths
+        .iter()
+        .map(|p| folders(p).map(tells).collect())
+        .collect()
+}
+
+/// A path in `room` columns, with an ellipsis for what is left out. What tells it from the
+/// others stays, and with `more` as much of the rest as there is room for, from the end.
+fn fit_path(folders: &[Folder], room: usize, more: bool) -> String {
+    let text = |shown: &[bool], most: usize| {
+        let mut out = String::new();
+        for (i, (name, part)) in folders.iter().enumerate() {
+            let gap = i > 0 && !shown[i - 1];
+            if shown[i] {
+                out += if i > 0 { "/" } else { "" };
+                out += &cut_around(name, part.as_ref().unwrap_or(&(0..name.len())), most);
+            } else if !gap {
+                out += if i > 0 { "/…" } else { "…" };
+            }
+        }
+        out
+    };
+    let mut shown: Vec<bool> = folders.iter().map(|f| f.1.is_some()).collect();
+    for i in (0..folders.len()).rev() {
+        if more && !shown[i] {
+            shown[i] = true;
+            shown[i] = columns(&text(&shown, room)) <= room;
+        }
+    }
+    // Names that are too long even so get shorter together.
+    let mut most = room;
+    while most > 3 && columns(&text(&shown, most)) > room {
+        most -= 1;
+    }
+    cut_inside(&text(&shown, most), room)
+}
+
+/// The first `n` paths in `room` columns each. Two of them read the same only if they are,
+/// or if there is no room to tell.
+fn fit_paths(paths: &[&str], n: usize, room: usize) -> Vec<String> {
+    let all = differences(paths);
+    let mut texts: Vec<_> = all[..n].iter().map(|p| fit_path(p, room, true)).collect();
+    // The rest of one can read like what tells another: those do without it.
+    let mut same: Map<String, Vec<usize>> = Map::default();
+    for (i, text) in texts.iter().enumerate() {
+        same.entry(text.clone()).or_default().push(i);
+    }
+    for who in same.values() {
+        if who.iter().all(|&i| paths[i] == paths[who[0]]) {
+            continue;
+        }
+        let few: Vec<&str> = who.iter().map(|&i| paths[i]).collect();
+        for (&i, path) in who.iter().zip(differences(&few)) {
+            texts[i] = fit_path(&path, room, false);
+        }
+    }
+    texts
 }
 
 /// Eighth-block bar. Anything above zero shows at least a sliver.
@@ -950,14 +1119,22 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
             Span::styled(" exited", dim()),
         ],
         (false, n) => {
-            let count = format!(" ×{n}{}", if row.open { " ▾" } else { "" });
-            let room = c.name.saturating_sub(columns(&count) + 1);
+            let count = format!(" ×{n}");
+            let mixed = if row.mixed { " ≠" } else { "" };
+            let open = if row.open { " ▾" } else { "" };
+            let marks = columns(&count) + columns(mixed) + columns(open);
+            let room = c.name.saturating_sub(marks + 1);
             let shown = if columns(&row.name) > room {
                 fit(&row.name, room)
             } else {
                 row.name.to_string()
             };
-            vec![Span::raw(shown), Span::styled(count, dim())]
+            vec![
+                Span::raw(shown),
+                Span::styled(count, dim()),
+                Span::from(mixed).bold(),
+                Span::styled(open, dim()),
+            ]
         }
     };
     if total(&name) >= c.name {
@@ -1035,10 +1212,14 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         spans.push(Span::styled(format!("  {pid:>6}"), dim()));
     }
     if c.user > 0 {
-        spans.push(Span::styled(
-            format!("  {}", fit(&row.user, c.user - 2)),
-            dim(),
-        ));
+        let more = match row.users {
+            0 | 1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        let room = c.user - 2 - columns(&more);
+        let user = format!("{}{more}", fit(&row.user, room).trim_end());
+        let user = fit(&user, c.user - 2);
+        spans.push(Span::styled(format!("  {user}"), dim()));
     }
     if c.detail > 0 {
         spans.push(Span::styled(
@@ -1328,13 +1509,20 @@ fn entry(area: Rect, key: &'static str, room: usize, what: &str) -> Vec<Line<'st
         .collect()
 }
 
-/// Starts `at` that many lines down. Returns how far down that can be.
-fn dialog(f: &mut Buffer, title: &'static str, lines: Vec<Line<'static>>, at: usize) -> usize {
+/// Starts `at` that many lines down. Returns how far down that can be. There is space
+/// above and below the text if that makes it no higher than `most`.
+fn dialog(
+    f: &mut Buffer,
+    title: &'static str,
+    lines: Vec<Line<'static>>,
+    at: usize,
+    most: u16,
+) -> usize {
     let area = f.area;
     let (side, count) = (margin(area), lines.len() as u16);
     let widest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let width = (widest + 2 + 2 * side).min(area.width);
-    let above = u16::from(count + 4 <= area.height);
+    let above = u16::from(count + 4 <= most);
     let height = (count + 2 + 2 * above).min(area.height);
     let end = (count + 2 + 2 * above - height) as usize;
     let at = at.min(end);
@@ -1360,19 +1548,20 @@ fn dialog(f: &mut Buffer, title: &'static str, lines: Vec<Line<'static>>, at: us
     end
 }
 
-fn draw_confirm(f: &mut Buffer, app: &mut App) {
+/// `below`: lines at the bottom of the screen that have to stay in sight.
+fn draw_confirm(f: &mut Buffer, app: &mut App, below: usize) {
+    let area = f.area;
     let Some(c) = &mut app.confirm else { return };
     c.painted = true;
     let who = match c.targets.as_slice() {
         [one] => format!("{} (pid {})", c.name, one.pid),
         many => format!("all {} processes of {}", many.len(), c.name),
     };
-    let area = f.area;
     let room = (area.width - 2 - 2 * margin(area)) as usize;
     let mut lines = if columns(&who) + 6 <= room {
         vec![Line::from(vec![
             Span::raw("Stop "),
-            Span::from(who).bold(),
+            Span::from(who.clone()).bold(),
             Span::raw("?"),
         ])]
     } else {
@@ -1380,18 +1569,121 @@ fn draw_confirm(f: &mut Buffer, app: &mut App) {
         let lines = wrap_into(&format!("Stop {who}?"), room, 2);
         lines.into_iter().map(|l| Line::from(l).bold()).collect()
     };
+    let mut choices = Vec::new();
     if area.height >= 10 {
-        lines.push(Line::default());
+        choices.push(Line::default());
     }
-    lines.extend(entry(area, "y", 11, "ask it to quit"));
+    choices.extend(entry(area, "y", 11, "ask it to quit"));
     let force = if room < 40 && area.height < 12 {
         "force it" // what that costs is worth a line only if there is one
     } else {
         "force it, losing unsaved work"
     };
-    lines.extend(entry(area, "f", 11, force));
-    lines.extend(entry(area, "any other", 11, "leave it running"));
-    dialog(f, "Stop", lines, 0);
+    choices.extend(entry(area, "f", 11, force));
+    choices.extend(entry(area, "any other", 11, "leave it running"));
+    // In the middle of the screen it leaves as much below as above, or one line more.
+    let most = area.height - 2 * below as u16 + 1;
+    if let Some(mix) = &c.mix {
+        let rows = (most as usize).saturating_sub(2 + choices.len());
+        // For space above and below, which the dialog has if there is room.
+        let rows = if rows >= 8 { rows - 2 } else { rows };
+        if lines.len() + 1 > rows {
+            lines = vec![Line::from(cut(&format!("Stop {who}?"), room)).bold()];
+        }
+        if rows > lines.len() {
+            lines.extend(mix_lines(mix, room, rows - lines.len()));
+        } else {
+            let mut kinds = kinds(mix).join(", ");
+            let all = format!("Stop {} of ", c.targets.len());
+            if columns(&all) + 4 + columns(&kinds) + 3 > room {
+                kinds = kinds.replace("with place unknown", "unknown");
+            }
+            let left = room.saturating_sub(columns(&all) + columns(&kinds) + 3);
+            let name = cut(&c.name, left.max(4));
+            lines = vec![Line::from(cut(&format!("{all}{name}: {kinds}?"), room)).bold()];
+        }
+    }
+    lines.extend(choices);
+    dialog(f, "Stop", lines, 0, most);
+}
+
+/// What there is more than one of.
+fn kinds(mix: &Mix) -> Vec<String> {
+    let mut kinds = Vec::new();
+    for (n, what) in [(mix.users, "users"), (mix.places, "places")] {
+        if n > 1 {
+            kinds.push(format!("{n} {what}"));
+        }
+    }
+    if mix.unknown > 0 {
+        kinds.push(format!("{} with place unknown", mix.unknown));
+    }
+    kinds
+}
+
+const DIFFER: &str = "Not all the same: ";
+
+/// What the processes are that would be stopped, in at most `rows` lines.
+fn mix_lines(mix: &Mix, room: usize, rows: usize) -> Vec<Line<'static>> {
+    let several = mix.users > 1 || mix.places > 1;
+    let mut head = kinds(mix);
+    // What is not known has a line of its own if it needs one.
+    let long = columns(&head.join(", ")) + DIFFER.len() > room;
+    let own = long && several && mix.unknown > 0 && rows > 1;
+    let unknown = head.pop_if(|_| own);
+    let mut head = head.join(", ");
+    if several && DIFFER.len() + columns(&head) <= room {
+        head.insert_str(0, DIFFER);
+    }
+    let head = [Some(head), unknown].into_iter().flatten();
+    let head = head.map(|l| Line::from(cut(&l, room)).bold());
+    let mut lines: Vec<_> = head.collect();
+    let all = &mix.origins;
+    let shown = match rows - lines.len() {
+        left if left >= all.len() => all.len(),
+        left => left.saturating_sub(1), // the last line says how many more
+    };
+    if shown == 0 {
+        return lines;
+    }
+    let counts: Vec<String> = all.iter().map(|o| format!("×{}", o.count)).collect();
+    let count_width = counts.iter().map(|c| columns(c)).max().unwrap_or(0);
+    let left = room.saturating_sub(count_width + 2);
+    let user_width = match (mix.users > 1, mix.by_place()) {
+        (false, _) => 0,
+        (true, false) => left,
+        (true, true) => {
+            let names = all[..shown].iter().map(|o| columns(&o.user));
+            names.max().unwrap_or(0).min(left / 3)
+        }
+    };
+    let gap = if user_width > 0 { "  " } else { "" };
+    let mut lead: Vec<String> = Vec::new();
+    for (o, count) in all.iter().zip(&counts).take(shown) {
+        lead.push(format!("{count:>count_width$}  {}", fit(&o.user, user_width)) + gap);
+    }
+    if mix.by_place() {
+        // Those that are not shown count too, or they would seem not to be there.
+        let known: Vec<&str> = all.iter().filter_map(|o| o.place.as_deref()).collect();
+        let left = room - columns(&lead[0]);
+        let n = all[..shown].iter().filter(|o| o.place.is_some()).count();
+        let mut places = fit_paths(&known, n, left).into_iter();
+        for (o, text) in all.iter().zip(&mut lead) {
+            let place = o.place.as_ref().and_then(|_| places.next());
+            *text += &place.unwrap_or_else(|| cut("place unknown", left));
+        }
+    }
+    lines.extend(lead.iter().map(|l| Line::from(l.trim_end().to_string())));
+    if shown < all.len() {
+        let what = match (mix.users > 1, mix.by_place()) {
+            (true, true) => ", by user and place",
+            (true, false) => " users",
+            _ => " places",
+        };
+        let more = format!("and {} more{what}", all.len() - shown);
+        lines.push(Line::styled(cut(&more, room), dim()));
+    }
+    lines
 }
 
 fn draw_help(f: &mut Buffer, app: &mut App) {
@@ -1425,6 +1717,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("~", "estimated: CPU time that no visible process used"),
             ("≥", "at least: part of the app is unknown"),
             ("–", "unknown: the system will not say without sudo"),
+            ("≠", "programs of one name in different places"),
             ("", ""),
             ("↑ ↓  j k", "select, and hold rows still"),
             ("enter  ← →", "open or close an app's processes"),
@@ -1452,7 +1745,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
         let hint = wrap(WORDS.root_hint, room).into_iter();
         lines.extend(hint.map(|l| Line::styled(l, dim())));
     }
-    let end = dialog(f, "Help", lines, app.help_at);
+    let end = dialog(f, "Help", lines, app.help_at, area.height);
     app.set_help_end(end);
 }
 
@@ -1743,7 +2036,7 @@ pub mod tests {
                 assert!(a.help);
                 seen = seen.replace("↓ more", "") + &screen(&mut a, w, h).concat();
             }
-            for want in ["100% CPU", "esc ", "sudo."] {
+            for want in ["100% CPU", "≠ ", "esc ", "sudo."] {
                 assert!(seen.contains(want), "no {want:?} at {w}×{h}");
             }
             press(&mut a, KeyCode::Enter);
@@ -1763,6 +2056,225 @@ pub mod tests {
                     assert!(s.contains(want), "no {want:?} at {w}×{h} in\n{s}");
                 }
             }
+        }
+    }
+
+    const PHONES_TOO: [(u16, u16); 3] = [(80, 24), (42, 45), (42, 20)];
+
+    /// `who` is what `app` is made of: user and place.
+    fn made_of(who: &[(&str, &str)]) -> App {
+        let mut a = App::new(host(), 250);
+        let mut procs: Vec<_> = (100..)
+            .zip(who)
+            .map(|(pid, (user, place))| crate::origin::tests::at(pid, user, place))
+            .collect();
+        procs.push(proc(9, "plain", 0.0, 0));
+        a.update(View::of(procs), Instant::now());
+        press(&mut a, KeyCode::Down);
+        a
+    }
+
+    /// What is on the screen when that is to be stopped.
+    fn question(who: &[(&str, &str)], w: u16, h: u16) -> String {
+        let mut a = made_of(who);
+        press(&mut a, KeyCode::Char('x'));
+        screen(&mut a, w, h).join("\n")
+    }
+
+    #[track_caller]
+    fn has(s: &str, wanted: &[&str]) {
+        for want in wanted {
+            assert!(s.contains(want), "no {want:?} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn a_row_of_programs_in_different_places_is_marked() {
+        let line = |a: &mut App, w, h| {
+            let s = screen(a, w, h);
+            s.into_iter().find(|l| l.contains("app ×")).unwrap()
+        };
+        for (w, h) in PHONES_TOO {
+            let mut a = made_of(&[("me", "/a/app"), ("me", "/b/app")]);
+            assert!(line(&mut a, w, h).contains("app ×2 ≠ "), "{w}×{h}");
+            press(&mut a, KeyCode::Enter);
+            assert!(line(&mut a, w, h).contains("app ×2 ≠ ▾ "), "{w}×{h}");
+            // Neither another user nor an unknown place is a different place.
+            for other in [("root", "/a/app"), ("me", "")] {
+                let mut a = made_of(&[("me", "/a/app"), other]);
+                assert!(!line(&mut a, w, h).contains('≠'), "{w}×{h}");
+            }
+        }
+        // A name that has to be cut leaves the mark alone.
+        let mut a = made_of(&[("me", "/a/app"), ("me", "/b/app")]);
+        for p in &mut a.view.procs {
+            let id = std::sync::Arc::get_mut(&mut p.identity).unwrap();
+            id.group = "a very long name that fits in no column at all".into();
+        }
+        a.update(View::of(a.view.procs.clone()), Instant::now());
+        for w in 40..200 {
+            has(&screen(&mut a, w, 24).join("\n"), &["… ×3 ≠ "]);
+        }
+    }
+
+    #[test]
+    fn a_row_says_how_many_users_it_has() {
+        let users = [("_windowserver", "/a"), ("me", "/a"), ("root", "/a")];
+        let s = screen(&mut made_of(&users), 110, 24).join("\n");
+        has(&s, &["… +2 "]);
+        let s = screen(&mut made_of(&users[1..2]), 110, 24).join("\n");
+        assert!(!s.contains('+'), "{s}");
+    }
+
+    #[test]
+    fn the_question_lists_what_is_not_the_same() {
+        let (a, b) = ("/Applications/app.app", "/x/Downloads/app.app");
+        for (w, h) in PHONES_TOO {
+            let ask = |who: &[(&str, &str)], wanted: &[&str]| {
+                let s = question(who, w, h);
+                has(&s, &["Stop all", "ask it to quit", "force it", "any other"]);
+                has(&s, wanted);
+                s
+            };
+            ask(
+                &[("me", a), ("me", b), ("me", b)],
+                &[
+                    "Not all the same: 2 places ",
+                    "×2  /x/Downloads/app.app",
+                    "×1  /Applications/app.app",
+                ],
+            );
+            let s = ask(
+                &[("me", a), ("root", a), ("root", a)],
+                &["Not all the same: 2 users ", "×2  root", "×1  me"],
+            );
+            assert!(!s.contains(a), "the same for all\n{s}");
+            ask(
+                &[("me", a), ("root", b)],
+                &[
+                    "Not all the same: 2 users, 2 places ",
+                    "×1  me    /Applications/app.app",
+                    "×1  root  /x/Downloads/app.app",
+                ],
+            );
+            let s = ask(
+                &[("me", a), ("me", a), ("me", "")],
+                &["1 with place unknown", "×2  /App", "×1  place unknown"],
+            );
+            assert!(!s.contains("Not all"), "nobody knows\n{s}");
+            let s = ask(&[("me", a), ("me", b), ("root", "")], &["×1  root  place"]);
+            has(&s, &["2 users, 2 places", "1 with place unknown"]);
+            assert!(!question(&[("me", a), ("me", a)], w, h).contains("Not all"));
+        }
+    }
+
+    /// However many there are, and however long their names.
+    #[test]
+    fn a_long_list_leaves_room_for_the_choices() {
+        let long = |i| format!("/Volumes/{}/{i:02}/app.app", "deep/".repeat(30));
+        let places: Vec<String> = (0..60).map(long).collect();
+        let who: Vec<_> = places.iter().map(|p| ("some.long.name", &**p)).collect();
+        let mut two = who.clone();
+        two[0].0 = "me";
+        for (who, what) in [(who, " places "), (two, ", by user and place ")] {
+            for (w, h) in PHONES_TOO {
+                let s = question(&who, w, h);
+                let listed = s.matches("/app.app").count();
+                assert!(listed >= 2, "{s}");
+                let more = format!("and {} more{what}", 60 - listed);
+                has(&s, &["Stop all 60", "60 places", "/00/app.app", &more]);
+                has(&s, &["ask it to quit", "force it", "any other"]);
+            }
+        }
+        let users: Vec<_> = (0..60).map(|i| format!("user{i}")).collect();
+        let who: Vec<_> = users.iter().map(|u| (&**u, "/a")).collect();
+        has(&question(&who, 42, 20), &["and 5", " more users "]);
+    }
+
+    /// The question must not hide what is said about an answer, wherever one that has
+    /// nothing to list does not. It is no wider for a list that fits.
+    #[test]
+    fn what_differs_is_said_at_every_size_beside_what_an_answer_got() {
+        let early = |who: &[(&str, &str)], w, h| {
+            let mut a = made_of(who);
+            press(&mut a, KeyCode::Char('x'));
+            press(&mut a, KeyCode::Char('y'));
+            screen(&mut a, w, h)
+        };
+        // Here there is one line for all of it.
+        has(
+            &question(&[("me", "/a"), ("me", "")], 30, 8),
+            &["of app: 1 unknown?"],
+        );
+        let places: Vec<String> = (0..30).map(|i| format!("/{i}/app")).collect();
+        let many: Vec<_> = places.iter().map(|p| ("me", &**p)).collect();
+        for w in [30, 33, 36, 42, 60, 79, 80, 120, 160] {
+            for h in 7..50 {
+                let plain = early(&[("me", "/a"), ("me", "/a")], w, h);
+                for (who, what) in [(&many[..2], "2 places"), (&many, "30 places")] {
+                    let s = early(who, w, h);
+                    let all = s.join("\n");
+                    has(&all, &["Stop ", what, "ask it to quit", "any other"]);
+                    let last = h as usize - 1;
+                    if plain[last].contains("not stopped") || w >= 42 {
+                        assert_eq!(s[last], plain[last], "{w}×{h}\n{all}");
+                    }
+                    if w >= 80 {
+                        let frame = s.iter().find(|l| l.contains("╭ Stop")).unwrap();
+                        let width = frame.matches('─').count();
+                        assert!(width < 60, "{width} of {w}\n{all}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn places_can_be_told_apart_however_little_room_there_is() {
+        let name = "A program with a name of some length.app";
+        let folders = |f: &dyn Fn(usize) -> String| -> Vec<String> { (0..12).map(f).collect() };
+        for all in [
+            folders(&|i| format!("/Users/me/Library/Some/Where/copy {i}/{name}")),
+            folders(&|i| format!("/{i}/Library/Some/Where/Deep/Down/In/The/Disk/{name}")),
+            folders(&|i| format!("/Users/me/a-long-name-for-a-folder-of-release-{i:02}/{name}")),
+            // Two at a time have the same start, or the same end.
+            folders(&|i| format!("/srv/{}/quite/some/way/down/{}/{name}", i / 2, i % 2)),
+            folders(&|i| match i {
+                0 => format!("/{name}"),
+                i => format!("/Volumes/Backup of the disk/{i}/below/that/too/{name}"),
+            }),
+            // The difference is in the middle of a name that is too long.
+            folders(&|i| {
+                let long = "a-rather-long-folder-name-for-build";
+                format!("/opt/{long}-{i:02}-of-the-nightly-series/Some Long Program Name.app")
+            }),
+            folders(&|i| {
+                let python = format!("cpython-3.12.{i}-macos-aarch64-none");
+                format!("/Users/me/.local/share/uv/python/{python}/bin/python3.12")
+            }),
+            // One goes on where another ends.
+            folders(&|i| {
+                format!("/A{}", format!("/{name}").repeat(i % 2 + 1)) + &"/B".repeat(i / 2)
+            }),
+            // With as much as there is room for, the second reads like what tells the third.
+            vec![
+                "/some-folder-with-quite-a-name/X-1.2.3-arm/copy 2/x.app".into(),
+                "/copy/long-name-of-b-folder/X-1.2.4-arm/X-1.2.4-arm".into(),
+                "/copy/long-name-of-b-folder/X-1.2.4-arm/X-1.2.4-arm/X-1.2.4-arm".into(),
+            ],
+        ] {
+            let paths: Vec<&str> = all.iter().map(|p| &**p).collect();
+            let twice = paths.repeat(2);
+            for room in 24..100 {
+                // The same place, for two users.
+                let mut cut = fit_paths(&twice, twice.len(), room);
+                assert_eq!(cut.split_off(all.len()), cut);
+                assert!(cut.iter().all(|c| columns(c) <= room), "{room} {cut:#?}");
+                let told: std::collections::HashSet<_> = cut.iter().collect();
+                assert_eq!(told.len(), all.len(), "{room} {cut:#?}");
+                assert!(!cut.iter().any(|c| c == "…"), "{room} {cut:#?}");
+            }
+            assert_eq!(fit_paths(&paths, all.len(), 300), paths);
         }
     }
 
