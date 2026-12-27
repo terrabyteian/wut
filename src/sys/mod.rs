@@ -10,6 +10,8 @@ use std::time::{Instant, SystemTime};
 
 use crate::identity::Identity;
 
+#[cfg(any(target_os = "linux", test))]
+mod inherit;
 mod quiet;
 mod unix;
 pub use unix::{own_cpu_ns, signal};

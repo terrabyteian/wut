@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 
 use super::drm::{Drm, Opened};
+use super::inherit::{settle, Account, Tally};
 use super::nvml::Nvml;
 use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
@@ -42,11 +43,21 @@ struct Known {
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
     ended: bool,
+    /// The disk use in here is its own, without that of children it has collected.
     usage: Option<Reading<Usage>>,
+    io: Account,
     cards: Opened,
     /// What the cards have done for it since we first saw it.
     gpu_ns: u64,
     seen: u64,
+    /// Where it is in the list of the sample it was last seen in.
+    row: usize,
+}
+
+impl Known {
+    fn io(&mut self) -> &mut Account {
+        &mut self.io
+    }
 }
 
 pub struct Collector {
@@ -54,6 +65,8 @@ pub struct Collector {
     home: String,
     space: Space,
     known: Map<i32, Known>,
+    /// Who was there in the last sample and is not in this one.
+    gone: Map<i32, Account>,
     users: Map<u32, Arc<str>>,
     /// Block device or interface name → whether it is real hardware.
     drives: Map<String, bool>,
@@ -81,6 +94,7 @@ impl Collector {
             space: Space::watch(home.clone()),
             home,
             known: Map::default(),
+            gone: Map::default(),
             users: Map::default(),
             drives: Map::default(),
             links: Map::default(),
@@ -174,6 +188,7 @@ impl Collector {
                 continue;
             };
             known.seen = self.generation;
+            known.row = out.len();
             let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
             if drm.tells {
                 known.gpu_ns += drm.work(pid, &mut known.cards, files, usage.cpu_ns, now);
@@ -196,7 +211,26 @@ impl Collector {
                 gpu_ns: told.then_some(known.gpu_ns),
             });
         }
-        all.retain(|_, k| k.seen == self.generation);
+        all.retain(|pid, k| {
+            let here = k.seen == self.generation;
+            if !here {
+                self.gone.insert(*pid, std::mem::take(&mut k.io));
+            }
+            here
+        });
+        settle(
+            &mut all,
+            &self.gone,
+            self.generation,
+            Known::io,
+            |k, own| {
+                if let Some(last) = &mut k.usage {
+                    last.value.disk = Some(own);
+                    out[k.row].usage = Some(last.value);
+                }
+            },
+        );
+        self.gone.clear();
         self.known = all;
         self.drm = drm;
         self.quiet = quiet;
@@ -248,21 +282,34 @@ impl Collector {
                         confirmed: false,
                         ended: false,
                         usage: None,
+                        io: Account::new(key.start_us),
                         cards: Opened::default(),
                         gpu_ns: 0,
                         seen: 0,
+                        row: 0,
                     };
+                    if let Some(last) = all.remove(&pid) {
+                        self.gone.insert(pid, last.io);
+                    }
                     let slot = all.entry(pid).insert_entry(known);
                     (slot.into_mut(), false)
                 }
             };
             known.ended = stat.ended();
+            (known.io.parent, known.io.faults) = (stat.ppid, stat.faults);
             let cpu_ns = stat.cpu_ns();
             // Memory and disk hardly change without any CPU use.
             let last = known.usage.as_ref().map(|r| r.value);
             let usage = match last {
                 Some(last) if same && last.cpu_ns == cpu_ns && !quiet.sweeping() => last,
-                _ => self.usage(pid, cpu_ns, files),
+                _ => {
+                    let mut usage = self.usage(pid, cpu_ns, files);
+                    usage.disk = usage.disk.map(|disk| {
+                        let faults = stat.collected_faults;
+                        known.io.read(Tally { disk, faults }, self.generation)
+                    });
+                    usage
+                }
             };
             quiet.note(&mut known.usage, |u| u.cpu_ns, usage);
             usage
@@ -449,6 +496,9 @@ struct Stat<'a> {
     comm: Cow<'a, str>,
     ppid: i32,
     flags: u64,
+    /// Page faults that needed no disk: its own, and those of children it has collected.
+    faults: u64,
+    collected_faults: u64,
     /// User plus system time, in clock ticks.
     cpu: u64,
     threads: u64,
@@ -471,6 +521,8 @@ impl<'a> Stat<'a> {
             comm: String::from_utf8_lossy(line.get(open + 1..close)?),
             ppid: f.get(1)?.parse().ok()?,
             flags: n(9)?,
+            faults: n(10)?,
+            collected_faults: n(11)?,
             cpu: n(14)? + n(15)?,
             threads: n(20)?,
             start: n(22)?,
@@ -803,6 +855,7 @@ mod tests {
             (&*s.comm, s.ppid, s.cpu, s.start),
             ("a) b (c", 7, 200, 12345)
         );
+        assert_eq!((s.faults, s.collected_faults), (1, 2));
         assert!(s.flags & PF_KTHREAD != 0);
         assert!(Stat::parse(b"").is_none() && Stat::parse(b"42 (sh)").is_none());
     }
@@ -863,6 +916,71 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         child.wait().unwrap();
+    }
+
+    /// The kernel adds what a child did to its parent once that collects it.
+    #[test]
+    fn what_a_child_has_written_is_not_its_parents_doing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, Command, Stdio};
+        const SIZE: u64 = 32 << 20;
+        /// Leaves nothing behind, however the test ends.
+        struct Shell(Child, PathBuf);
+        impl Drop for Shell {
+            fn drop(&mut self) {
+                // The other shell ends by itself when there is nothing left to read.
+                let _ = (self.0.kill(), self.0.wait());
+                let _ = fs::remove_file(&self.1);
+            }
+        }
+        let written = |io: &str| Some(process_io(&fs::read_to_string(io).ok()?)?.written);
+        // Not in /tmp, which is often in memory. What is written there does not count.
+        let file = PathBuf::from(format!("/var/tmp/wut-child-{}", std::process::id()));
+        let mine = || written("/proc/thread-self/io");
+        let before = mine();
+        let tried = fs::write(&file, [1; 1 << 16]);
+        let counts = mine() > before;
+        let _ = fs::remove_file(&file);
+        if let Err(e) = tried {
+            eprintln!("not tested: cannot write to /var/tmp: {e}");
+            return;
+        }
+        if !counts {
+            eprintln!("not tested: the kernel does not count what is written to /var/tmp");
+            return;
+        }
+        // Each shell says so when the one it has waited for is gone.
+        let script = format!(
+            "(head -c {SIZE} /dev/zero > {}; echo; read x); echo; read x; exit",
+            file.display()
+        );
+        let shell = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut shell = Shell(shell, file);
+        let pid = shell.0.id() as i32;
+        let mut says = BufReader::new(shell.0.stdout.take().unwrap()).lines();
+        let mut c = Collector::new().unwrap();
+        let mut shows = |pid| {
+            let s = c.sample().unwrap();
+            let p = s.procs.into_iter().find(|p| p.key.pid == pid).unwrap();
+            p.usage.unwrap().disk.unwrap().written
+        };
+        says.next().unwrap().unwrap();
+        let before = shows(pid);
+        shell.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        says.next().unwrap().unwrap();
+        let mut after = vec![shows(pid)];
+        // By then every process is read again, idle or not.
+        std::thread::sleep(Duration::from_millis(600));
+        after.push(shows(pid));
+        let raw = written(&format!("/proc/{pid}/io")).unwrap();
+        assert!(raw >= SIZE, "the kernel has added only {raw} bytes");
+        let most = after.into_iter().max().unwrap() - before;
+        assert!(most < SIZE / 8, "{most} bytes on the parent");
     }
 
     #[test]
