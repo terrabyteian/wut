@@ -935,6 +935,125 @@ mod tests {
         assert_eq!(advance(5_000_000_000, 10), 0);
     }
 
+    #[test]
+    fn what_came_in_is_down_and_what_went_out_is_up() {
+        let data = |ibytes, obytes| {
+            // SAFETY: zeroed is valid for this struct of integers.
+            let mut d: libc::if_data64 = unsafe { std::mem::zeroed() };
+            (d.ifi_ibytes, d.ifi_obytes) = (ibytes, obytes);
+            d
+        };
+        let mut net = NetCounters::default();
+        // What went through before we looked is not counted.
+        net.count(4, &data(1_000_000, 2_000_000));
+        net.count(5, &data(7_000_000, 8_000_000));
+        assert_eq!(net.total, Flow::default());
+        net.count(4, &data(1_000_300, 2_000_050));
+        net.count(5, &data(7_004_000, 8_000_600));
+        let (read, written) = (4300, 650);
+        assert_eq!(net.total, Flow { read, written });
+        // A tunnel's traffic also crosses one of the others.
+        let counted = ["en0", "en12", "pdp_ip0", "lo0", "utun3", "bridge0", "awdl0"]
+            .map(|name| is_physical(name.as_bytes()));
+        assert_eq!(counted, [true, true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_sample_has_what_the_drives_and_the_network_have_done() {
+        let mut c = Collector::new().unwrap();
+        // More than any machine has moved, so that one cannot pass for the other.
+        let (read, written) = (1 << 60, 1 << 61);
+        c.net.total = Flow { read, written };
+        let s = c.sample().unwrap();
+        let (disk, net) = (s.disk.unwrap(), s.net.unwrap());
+        assert!(net.read >= read && net.written >= written, "{net:?}");
+        // Since boot, and it did boot from something.
+        assert!((1..read).contains(&disk.read), "{disk:?}");
+        assert!((1..written).contains(&disk.written), "{disk:?}");
+        // Every Mac has an `en0`, connected or not, and virtual ones do too.
+        assert!(!c.net.last.is_empty(), "no interface was read");
+    }
+
+    #[test]
+    fn a_core_is_busy_whenever_it_is_not_idle() {
+        // User, system, idle, nice.
+        let max = u32::MAX;
+        let raw = [100, 20, 3000, 4, 0, 0, 500, 0, max, max, max, max];
+        let got: Vec<_> = ticks(&raw).iter().map(|t| (t.busy, t.total)).collect();
+        let max = u64::from(max);
+        assert_eq!(got, [(124, 3124), (0, 500), (3 * max, 4 * max)]);
+    }
+
+    #[test]
+    fn memory_is_split_as_in_activity_monitor() {
+        // SAFETY: zeroed is valid for these structs of integers.
+        let (mut vm, mut swap): (libc::vm_statistics64, libc::xsw_usage) =
+            unsafe { std::mem::zeroed() };
+        // What is not part of the answer is there to be mistaken for it.
+        vm.free_count = 1_000_000;
+        vm.active_count = 2_000_000;
+        vm.inactive_count = 3_000_000;
+        vm.speculative_count = 4_000_000;
+        vm.external_page_count = 5_000_000;
+        vm.total_uncompressed_pages_in_compressor = 6_000_000;
+        vm.internal_page_count = 700;
+        vm.purgeable_count = 50;
+        vm.wire_count = 200;
+        vm.compressor_page_count = 30;
+        (swap.xsu_total, swap.xsu_avail, swap.xsu_used) = (4096, 3072, 1024);
+        let m = split(1 << 30, 16384, &vm, Some(swap), Some(1));
+        assert_eq!(m.total, 1 << 30);
+        assert_eq!(m.app, 650 * 16384);
+        assert_eq!(m.wired, 200 * 16384);
+        assert_eq!(m.compressed, 30 * 16384);
+        assert_eq!(m.used(), 880 * 16384);
+        assert_eq!(m.swap_used, 1024);
+        // The same values as `DISPATCH_MEMORYPRESSURE_NORMAL`, `_WARN` and `_CRITICAL`.
+        let pressure = [1, 2, 4].map(|level| split(0, 0, &vm, None, Some(level)).pressure);
+        let want = [Pressure::Normal, Pressure::Warning, Pressure::Critical];
+        assert_eq!(pressure, want);
+    }
+
+    /// Only sizes that never change: everything else would have moved on by the time
+    /// it is read a second time.
+    #[test]
+    fn memory_and_disk_are_as_large_as_they_are_elsewhere() {
+        // Not a second source, as libc asks for `hw.memsize` too: this checks that the
+        // size gets through unchanged.
+        // SAFETY: sysconf has no preconditions.
+        let [pages, page] =
+            [libc::_SC_PHYS_PAGES, libc::_SC_PAGESIZE].map(|n| unsafe { libc::sysconf(n) } as u64);
+        let c = Collector::new().unwrap();
+        assert_eq!(c.memory().unwrap().total, pages * page);
+
+        let (free, total) = space().unwrap();
+        // Another call, which answers in bytes. (`statvfs` counts blocks in 32 bits.)
+        // The answer: its own length, and the size in two halves.
+        let mut answer = [0u32; 3];
+        // SAFETY: zeroed is valid for attrlist, the path is NUL-terminated, and the
+        // buffer has the size we pass.
+        let rc = unsafe {
+            let mut want: libc::attrlist = std::mem::zeroed();
+            want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+            want.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_SIZE;
+            let (want, room) = ((&raw mut want).cast(), size_of_val(&answer));
+            libc::getattrlist(c"/".as_ptr(), want, answer.as_mut_ptr().cast(), room, 0)
+        };
+        assert_eq!((rc, answer[0]), (0, 12));
+        // The system and the user's data share all the room there is.
+        assert_eq!(total, u64::from(answer[1]) | u64::from(answer[2]) << 32);
+        assert!(0 < free && free < total, "{free} of {total}");
+    }
+
+    #[test]
+    fn free_space_is_what_a_user_may_still_fill() {
+        // SAFETY: zeroed is valid for this struct of integers and characters.
+        let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+        (s.f_bsize, s.f_iosize) = (4096, 1 << 20);
+        (s.f_blocks, s.f_bfree, s.f_bavail) = (1000, 300, 200);
+        assert_eq!(free_and_total(&s), (200 * 4096, 1000 * 4096));
+    }
+
     /// Where both can be read, they have to agree, or programs of ours and of the
     /// system's could not be compared.
     #[test]
@@ -953,6 +1072,84 @@ mod tests {
         let cpu = ratio(ledger.cpu_ns, libproc.cpu_ns);
         assert!((0.8..1.1).contains(&cpu), "{ledger:?} {libproc:?}");
         assert!(c.usage(1).is_none() || unix::is_root());
+    }
+
+    #[test]
+    fn a_process_has_used_what_it_did_itself_and_what_the_system_did_for_it() {
+        // SAFETY: zeroed is valid for this struct of integers.
+        let mut r: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        (r.ri_user_time, r.ri_system_time) = (2400, 240);
+        (r.ri_child_user_time, r.ri_child_system_time) = (1 << 40, 1 << 41);
+        (r.ri_resident_size, r.ri_wired_size) = (1 << 42, 1 << 43);
+        r.ri_phys_footprint = 5000;
+        (r.ri_diskio_bytesread, r.ri_diskio_byteswritten) = (600, 70);
+        // As on Apple Silicon.
+        let u = used((125, 3), &r);
+        assert_eq!((u.cpu_ns, u.footprint), (110_000, 5000));
+        let (read, written) = (600, 70);
+        assert_eq!(u.disk, Some(Flow { read, written }));
+    }
+
+    #[test]
+    fn the_disk_use_of_a_service_is_only_put_down_to_a_process_that_is_alone_in_it() {
+        let alone = |processes: &[(u64, bool, bool)]| {
+            let mut services = Services::default();
+            for (at, &(id, refused, fresh)) in processes.iter().enumerate() {
+                services.add(at, id, refused, fresh);
+            }
+            services.alone().collect::<Vec<_>>()
+        };
+        // Two that are alone, and two that share a service.
+        let hidden = [70, 80, 80, 90].map(|id| (id, true, true));
+        assert_eq!(alone(&hidden), [(0, 70), (3, 90)]);
+        // One of a service can be read, so what is the other's cannot be told.
+        assert!(alone(&[(80, true, true), (80, false, true)]).is_empty());
+        assert!(alone(&[(80, false, true), (80, true, true)]).is_empty());
+        // This one says itself what it used.
+        assert!(alone(&[(70, false, true)]).is_empty());
+        // An old reading must not come with a new figure for the disk.
+        assert!(alone(&[(70, true, false)]).is_empty());
+        assert!(alone(&[(80, true, true), (80, true, false)]).is_empty());
+    }
+
+    /// Most of the system's own services are one process that we may not read.
+    #[test]
+    fn a_sample_has_the_disk_use_of_services() {
+        let s = Collector::new().unwrap().sample().unwrap();
+        let known = s.procs.iter().any(|p| p.service_disk.is_some());
+        // Root can read those processes themselves.
+        assert!(known || unix::is_root());
+    }
+
+    #[test]
+    fn work_of_the_gpu_goes_to_the_process_it_was_for() {
+        let nobody = Entry::parse(&[0; kinfo::SIZE]);
+        let coalitions = Coalitions::new();
+        let new = |pid| (pid, Known::new(nobody, &coalitions));
+        let (mut known, mut all): (Map<_, _>, _) = ([7, 8].map(new).into_iter().collect(), 0);
+        // The last one is gone already. The GPU did work for it.
+        for (pid, ns) in [(7, 1000), (8, 200), (7, 30), (9, 4)] {
+            credit(&mut known, &mut all, pid, ns);
+        }
+        assert_eq!((known[&7].gpu_ns, known[&8].gpu_ns), (1030, 200));
+        assert_eq!((known.len(), all), (2, 1234));
+    }
+
+    #[test]
+    fn a_sample_has_what_the_gpu_did_for_each_process() {
+        let mut c = Collector::new().unwrap();
+        // One that has seen nothing yet takes all that was ever done for news.
+        c.registry = Registry::new();
+        let mut done = 0;
+        Registry::new().gpu_work(|_, ns| done += ns);
+        let s = c.sample().unwrap();
+        assert_eq!(s.gpu_ns.is_some(), c.tells_gpu_use);
+        // The GPU of a virtual Mac has done nothing, as far as it tells.
+        if done > 0 {
+            assert!(s.gpu_ns.unwrap() > 0);
+            // `WindowServer` at least is still there.
+            assert!(s.procs.iter().any(|p| p.gpu_ns.unwrap() > 0));
+        }
     }
 
     #[test]

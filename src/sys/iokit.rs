@@ -402,6 +402,85 @@ mod tests {
         assert!(class[0].inherited("wut has no such property").is_none());
     }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDataCreate(a: CFTypeRef, bytes: *const u8, len: isize) -> CFTypeRef;
+        fn CFPropertyListCreateWithData(
+            a: CFTypeRef,
+            data: CFTypeRef,
+            options: usize,
+            format: *mut isize,
+            error: *mut CFTypeRef,
+        ) -> CFTypeRef;
+    }
+
+    /// From the notation that `ioreg -a` prints, without its first and last lines.
+    fn plist(text: &str) -> Cf {
+        let text = format!("<plist version=\"1.0\">{text}</plist>");
+        let null = std::ptr::null;
+        // SAFETY: the length is that of the text, which is copied. The outputs are
+        // optional, and both functions return a +1 reference or null.
+        unsafe {
+            let data = Cf::own(CFDataCreate(null(), text.as_ptr(), text.len() as isize)).unwrap();
+            let none = std::ptr::null_mut();
+            let list = CFPropertyListCreateWithData(null(), data.0, 0, none, none.cast());
+            Cf::own(list).expect("a valid property list")
+        }
+    }
+
+    #[test]
+    fn drives_say_what_was_read_and_what_was_written() {
+        let drive = |read: u64, written: u64| {
+            plist(&format!(
+                "<dict>
+                <key>Operations (Read)</key><integer>11</integer>
+                <key>Bytes (Read)</key><integer>{read}</integer>
+                <key>Total Time (Read)</key><integer>12</integer>
+                <key>Operations (Write)</key><integer>13</integer>
+                <key>Bytes (Write)</key><integer>{written}</integer>
+                <key>Total Time (Write)</key><integer>14</integer>
+                </dict>"
+            ))
+        };
+        let of = |drives: Vec<Cf>| transferred(drives.into_iter());
+        let flow = |read, written| Some(Flow { read, written });
+        assert_eq!(of(vec![drive(5000, 300)]), flow(5000, 300));
+        // More than 32 bits hold, and one that keeps no statistics.
+        let drives = vec![drive(5000, 300), plist("<dict/>"), drive(1 << 40, 1 << 41)];
+        assert_eq!(of(drives), flow((1 << 40) + 5000, (1 << 41) + 300));
+        assert_eq!(of(vec![plist("<dict/>")]), None);
+        assert_eq!(of(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_gpu_says_how_busy_it_is_and_what_memory_it_uses() {
+        let gpu = plist(
+            "<dict>
+            <key>Device Utilization %</key><integer>42</integer>
+            <key>Renderer Utilization %</key><integer>17</integer>
+            <key>Alloc system memory</key><integer>9000</integer>
+            <key>In use system memory</key><integer>7000</integer>
+            </dict>",
+        );
+        let g = load(&gpu).unwrap();
+        assert_eq!((g.busy, g.memory, g.memory_total), (0.42, 7000, None));
+        let over = "<dict><key>Device Utilization %</key><integer>130</integer></dict>";
+        assert_eq!(load(&plist(over)).unwrap().busy, 1.0);
+        assert!(load(&plist("<dict/>")).is_none());
+    }
+
+    /// Virtual Macs have a GPU that does not say, so `ioreg` decides what to expect.
+    #[test]
+    fn the_load_of_the_gpu_is_known_where_ioreg_knows_it() {
+        let ioreg = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-c", "IOAccelerator", "-d", "1"])
+            .output()
+            .unwrap();
+        assert!(ioreg.status.success());
+        let known = String::from_utf8_lossy(&ioreg.stdout).contains("\"Device Utilization %\"");
+        assert_eq!(Registry::new().gpu().is_some(), known);
+    }
+
     #[test]
     fn connections_to_a_gpu_belong_to_processes() {
         assert_eq!(creator_pid("pid 418, WindowServer"), Some(418));
@@ -423,5 +502,41 @@ mod tests {
         // Only what is new, which cannot be more than all the time there was.
         let most = start.elapsed().as_nanos() as u64 * 3 / 2 * r.gpus.len() as u64;
         assert!(since < most, "{since} ns of {most}, after {before}");
+    }
+
+    /// The same with known figures, also where the GPU does not tell.
+    #[test]
+    fn work_of_a_gpu_is_the_growth_of_the_account_of_each_connection() {
+        let time = Cf::string("accumulatedGPUTime").unwrap();
+        // One command queue after the other.
+        let usage = |queues: &[u64]| {
+            let queue = |ns| {
+                format!(
+                    "<dict><key>API</key><string>Metal</string>
+                    <key>lastSubmittedTime</key><integer>99999</integer>
+                    <key>accumulatedGPUTime</key><integer>{ns}</integer></dict>"
+                )
+            };
+            let queues: String = queues.iter().map(queue).collect();
+            sum(&plist(&format!("<array>{queues}</array>")), &time)
+        };
+        let client = |pid| Client { pid, worked: 0 };
+        let (mut a, mut b, mut none) = (client(Some(418)), client(Some(7)), client(None));
+        let mut added = Vec::new();
+        let mut add = |pid, ns| added.push((pid, ns));
+        assert!(a.settle(|| usage(&[3_000_000, 500]), &mut add));
+        assert!(b.settle(|| usage(&[20]), &mut add));
+        assert!(a.settle(|| usage(&[3_000_000, 750]), &mut add));
+        // Nothing new; then a queue is closed, and the other one goes on.
+        assert!(b.settle(|| usage(&[20]), &mut add));
+        assert!(a.settle(|| usage(&[800]), &mut add));
+        assert!(a.settle(|| usage(&[900]), &mut add));
+        // Most have an account without any queues in it.
+        let mut idle = client(Some(9));
+        assert!(idle.settle(|| usage(&[]), &mut add));
+        // No account, and nobody whose account it could be.
+        assert!(!b.settle(|| None, &mut add));
+        assert!(!none.settle(|| usage(&[5]), &mut add));
+        assert_eq!(added, [(418, 3_000_500), (7, 20), (418, 250), (418, 100)]);
     }
 }
