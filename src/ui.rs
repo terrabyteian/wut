@@ -662,11 +662,9 @@ fn meters(app: &App, width: usize, two: bool) -> Vec<Line<'static>> {
     };
     // A floor on the scale keeps background chatter from looking like a storm.
     let peak = |values: &VecDeque<f64>| values.iter().copied().fold(1e6, f64::max);
-    let mut disk_detail = Vec::new();
-    if let Some((free, total)) = v.space {
-        let text = format!("{} free of {}", decimal(free as f64), decimal(total as f64));
-        disk_detail.push(vec![Span::raw(text)]);
-    }
+    let space = v.space.map_or("– free".into(), |(free, total)| {
+        format!("{} free of {}", decimal(free as f64), decimal(total as f64))
+    });
 
     let mut all = vec![
         line(
@@ -691,7 +689,7 @@ fn meters(app: &App, width: usize, two: bool) -> Vec<Line<'static>> {
         line(
             "Disk",
             flow(["read", "write"], v.disk),
-            disk_detail,
+            vec![vec![Span::raw(space)]],
             past(&v.history.disk, peak(&v.history.disk), |_| FLOW),
         ),
         line(
@@ -1851,9 +1849,10 @@ pub mod tests {
         let s = screen(&mut a, 100, 24);
         let row = s.iter().find(|l| l.contains("secret")).unwrap();
         assert_eq!(row.matches('–').count(), 4, "{row}");
-        for label in ["Disk ", "Network"] {
+        // Read, written and free; received and sent.
+        for (label, dashes) in [("Disk ", 3), ("Network", 2)] {
             let row = s.iter().find(|l| l.contains(label)).unwrap();
-            assert_eq!(row.matches('–').count(), 2, "{row}");
+            assert_eq!(row.matches('–').count(), dashes, "{row}");
         }
     }
 
