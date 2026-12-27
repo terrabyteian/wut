@@ -87,6 +87,11 @@ A part near the limit it reports also shows up in the top line of the usage scre
   resident minus shared memory. Neither is RSS, which counts shared libraries
   once per process. File cache counts as available in the machine's total.
 - **`–`** means the system will not say. It is never shown as 0.
+- **`≥`** before the figure of an app means at least that much: the system will not say
+  what some of its processes use, and this is the sum of the others. The table of
+  `wut --once` has `>=` there, directly before the number, so a script that reads
+  numbers has to take it off first. To make room for it, the CPU, GPU, memory and disk
+  columns are each one character wider than up to 0.4.0.
 - **short-lived processes** (`~`) is CPU time that no visible process used:
   programs that started and finished between two refreshes, as in a build. In a
   container it reads **hidden processes**, because there it is mostly the rest

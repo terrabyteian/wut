@@ -85,6 +85,8 @@ struct Tracked {
     memory: Option<u64>,
     /// Its counters could be read in the last sample it was in.
     known: bool,
+    /// As in `RawProc`.
+    ended: bool,
     /// Last sample before it appeared: it had used nothing then.
     born_after: Option<Nanos>,
     exited: bool,
@@ -151,6 +153,31 @@ impl Tracked {
         let sum = |f: Flow| f.read + f.written;
         Some(sum(last).saturating_sub(sum(base)) as f64 / secs)
     }
+
+    /// What the system refuses to tell. A figure can also be missing because there is
+    /// nothing to tell: no rate after a single reading, and no memory of a process
+    /// that has ended.
+    fn withheld(&self) -> PerFigure {
+        if self.ended {
+            return PerFigure::default();
+        }
+        // `track` empties a series when it is refused a reading.
+        PerFigure {
+            cpu: !self.known,
+            gpu: self.gpu.points.is_empty(),
+            memory: !self.known && !self.exited,
+            disk: !self.known || self.disk.points.is_empty(),
+        }
+    }
+}
+
+/// Something that is true or not of each figure of a process or an app.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct PerFigure {
+    pub cpu: bool,
+    pub gpu: bool,
+    pub memory: bool,
+    pub disk: bool,
 }
 
 /// One live process, ready to show.
@@ -167,6 +194,9 @@ pub struct Proc {
     pub memory: Option<u64>,
     /// Bytes per second, read plus written.
     pub disk: Option<f64>,
+    /// `None` because the system refuses to tell, and not for want of a second reading
+    /// or because it has ended.
+    pub withheld: PerFigure,
     pub exited: bool,
 }
 
@@ -249,6 +279,9 @@ pub struct Group {
     pub gpu: Option<f64>,
     pub memory: Option<u64>,
     pub disk: Option<f64>,
+    /// The sum of only some of its processes, as the system withholds the figure of
+    /// others: the app uses at least this much. Never set where nothing is known.
+    pub partial: PerFigure,
 }
 
 /// Sums what is known; `None` only when nothing is.
@@ -274,6 +307,7 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
                 gpu: None,
                 memory: None,
                 disk: None,
+                partial: PerFigure::default(),
             });
             groups.len() - 1
         });
@@ -284,8 +318,16 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
         g.gpu = add(g.gpu, p.gpu);
         g.memory = add(g.memory, p.memory);
         g.disk = add(g.disk, p.disk);
+        g.partial.cpu |= p.withheld.cpu;
+        g.partial.gpu |= p.withheld.gpu;
+        g.partial.memory |= p.withheld.memory;
+        g.partial.disk |= p.withheld.disk;
     }
     for g in &mut groups {
+        g.partial.cpu &= g.cpu.is_some();
+        g.partial.gpu &= g.gpu.is_some();
+        g.partial.memory &= g.memory.is_some();
+        g.partial.disk &= g.disk.is_some();
         g.members.sort_by(|a, b| {
             let (a, b) = (&procs[*a as usize], &procs[*b as usize]);
             b.cpu
@@ -472,6 +514,7 @@ impl Model {
                 gpu: Series::new(),
                 memory: None,
                 known: false,
+                ended: false,
                 born_after: self.previous,
                 exited: false,
                 last_seen: now,
@@ -482,6 +525,7 @@ impl Model {
             }
             t.last_seen = now;
             t.known = p.usage.is_some();
+            t.ended = p.ended;
             if let Some(u) = p.usage.filter(|_| p.fresh) {
                 t.push_cpu(now, u.cpu_ns);
                 match (u.disk, p.service_disk) {
@@ -536,6 +580,7 @@ impl Model {
                     gpu,
                     memory: t.memory.filter(|_| t.known && !t.exited),
                     disk,
+                    withheld: t.withheld(),
                     exited: t.exited,
                 })
             })
@@ -566,6 +611,7 @@ impl Model {
                 gpu: None,
                 memory: None,
                 disk: None,
+                withheld: PerFigure::default(),
                 exited: false,
             });
         }
@@ -663,7 +709,9 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
         .filter(|g| g.memory.is_some())
         .max_by_key(|g| g.memory);
     let hog = hog.map_or(String::new(), |g| {
-        format!(", {} holds {}", g.name, bytes(g.memory.unwrap_or(0)))
+        let least = if g.partial.memory { "≥" } else { "" };
+        let memory = bytes(g.memory.unwrap_or(0));
+        format!(", {} holds {least}{memory}", g.name)
     });
     match v.memory.pressure {
         Pressure::Normal => say(Tone::Calm, "memory fine".into()),
@@ -716,6 +764,7 @@ mod tests {
                 disk: Some(Flow::default()),
             }),
             fresh: cpu_ms.is_some(),
+            ended: false,
             service_disk: None,
             gpu_ns: None,
         }
@@ -895,6 +944,77 @@ mod tests {
         }
     }
 
+    /// Of the four ways not to know a figure only the refusal makes a sum incomplete.
+    #[test]
+    fn a_sum_is_partial_only_where_the_system_refuses() {
+        let partial = PerFigure {
+            cpu: true,
+            memory: true,
+            disk: true,
+            gpu: true,
+        };
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut step = |i: u64, others: Vec<RawProc>| {
+            let mut procs = vec![raw(1, "app", Some(0))];
+            procs[0].gpu_ns = Some(0);
+            procs.extend(others);
+            let v = m.sample(sample(t0 + TICK * i as u32, 250 * i, 0, procs), 0);
+            v.groups.into_iter().next().unwrap()
+        };
+        let with = |pid, usage, gpu_ns, ended| {
+            let mut p = raw(pid, "app", usage);
+            (p.gpu_ns, p.ended) = (gpu_ns, ended);
+            p
+        };
+        // Nothing to compare with yet, which is nobody's refusal.
+        let g = step(0, vec![with(2, Some(0), Some(0), false)]);
+        assert_eq!((g.cpu, g.disk), (None, None));
+        assert_eq!(g.partial, PerFigure::default());
+        // All of it is refused, the sum is still that of the other one.
+        let g = step(1, vec![with(3, None, None, false)]);
+        assert_eq!((g.cpu, g.gpu, g.disk), (Some(0.0), Some(0.0), Some(0.0)));
+        assert_eq!((g.memory, g.partial), (Some(1 << 20), partial));
+        // A zombie has no figures because it has nothing any more.
+        let g = step(2, vec![with(3, None, None, true)]);
+        assert_eq!(g.partial, PerFigure::default());
+        // Only the disk use, as Linux does with the processes of others.
+        let mut p = with(4, Some(0), Some(0), false);
+        p.usage.as_mut().unwrap().disk = None;
+        let g = step(3, vec![p]);
+        let disk = PerFigure {
+            disk: true,
+            ..PerFigure::default()
+        };
+        assert_eq!(g.partial, disk);
+        // One that is still listed for what it did before it exited.
+        step(4, vec![with(5, Some(200), Some(0), false)]);
+        let g = step(5, Vec::new());
+        assert_eq!((g.members.len(), g.alive), (2, 1));
+        assert_eq!(g.partial, PerFigure::default());
+        // The same, but only what it did with the GPU was ever known. What it did
+        // otherwise was kept from us; memory it has none.
+        step(6, vec![with(6, None, Some(0), false)]);
+        step(7, vec![with(6, None, Some(100 * MS), false)]);
+        let g = step(8, Vec::new());
+        assert_eq!(g.alive, 1);
+        let rates = PerFigure {
+            cpu: true,
+            disk: true,
+            ..PerFigure::default()
+        };
+        assert_eq!(g.partial, rates);
+    }
+
+    #[test]
+    fn where_nothing_is_known_there_is_no_sum_to_be_partial() {
+        let mut m = Model::new(true);
+        let all = vec![raw(1, "app", None), raw(2, "app", None)];
+        let v = m.sample(sample(Instant::now(), 0, 0, all), 0);
+        let g = &v.groups[0];
+        assert_eq!((g.cpu, g.memory, g.disk), (None, None, None));
+        assert_eq!(g.partial, PerFigure::default());
+    }
+
     /// What a service has written before we looked is not what it does now.
     #[test]
     fn the_disk_use_of_a_service_counts_from_when_it_was_first_seen() {
@@ -1032,6 +1152,7 @@ mod tests {
             gpu: None,
             memory: Some(memory),
             disk: None,
+            withheld: PerFigure::default(),
             exited: false,
         };
         let mut v = View {
@@ -1049,6 +1170,10 @@ mod tests {
         assert_eq!(read(&mut v), ["CPU nearly idle", "memory fine"]);
         v.memory.pressure = Pressure::Critical;
         assert_eq!(read(&mut v)[0], "memory exhausted, Chrome holds 8.0 GB");
+        v.procs.push(proc("Chrome", 0.0, 0));
+        v.procs[2].memory = None;
+        v.procs[2].withheld.memory = true;
+        assert_eq!(read(&mut v)[0], "memory exhausted, Chrome holds ≥8.0 GB");
         v.memory.pressure = Pressure::Normal;
         v.cores = vec![0.95; 10];
         v.procs[0].cpu = Some(8.0);

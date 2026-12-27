@@ -25,6 +25,8 @@ const REIDENTIFY: Nanos = 60 * SEC;
 /// Inode of the machine's own pid namespace (PROC_PID_INIT_INO).
 const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
 const PF_KTHREAD: u64 = 0x0020_0000;
+/// The main thread is on its way out or gone. Others can still be running.
+const PF_EXITING: u64 = 0x4;
 
 struct Known {
     key: ProcKey,
@@ -33,6 +35,7 @@ struct Known {
     read_at: Nanos,
     /// The first read can land between `fork` and `exec`, so it is repeated.
     confirmed: bool,
+    ended: bool,
     usage: Option<Reading<Usage>>,
     cards: Opened,
     /// What the cards have done for it since we first saw it.
@@ -179,6 +182,7 @@ impl Collector {
                 identity: known.identity.clone(),
                 usage: Some(usage),
                 fresh,
+                ended: known.ended,
                 service_disk: None,
                 gpu_ns: told.then_some(known.gpu_ns),
             });
@@ -233,6 +237,7 @@ impl Collector {
                         identity: Arc::new(self.identity(pid, &stat)),
                         read_at: now,
                         confirmed: false,
+                        ended: false,
                         usage: None,
                         cards: Opened::default(),
                         gpu_ns: 0,
@@ -242,6 +247,7 @@ impl Collector {
                     (slot.into_mut(), false)
                 }
             };
+            known.ended = stat.ended();
             let cpu_ns = stat.cpu_ns();
             // Memory and disk hardly change without any CPU use.
             let last = known.usage.as_ref().map(|r| r.value);
@@ -436,6 +442,7 @@ struct Stat<'a> {
     flags: u64,
     /// User plus system time, in clock ticks.
     cpu: u64,
+    threads: u64,
     /// Clock ticks after boot.
     start: u64,
 }
@@ -456,8 +463,14 @@ impl<'a> Stat<'a> {
             ppid: f.get(1)?.parse().ok()?,
             flags: n(9)?,
             cpu: n(14)? + n(15)?,
+            threads: n(20)?,
             start: n(22)?,
         })
+    }
+    /// A zombie, or about to be one. A program can go on without its main thread, and
+    /// is listed as a zombie then too, but still counts its other threads.
+    fn ended(&self) -> bool {
+        self.flags & PF_EXITING != 0 && self.threads <= 1
     }
     fn cpu_ns(&self) -> u64 {
         self.cpu * tick_ns()
@@ -741,6 +754,17 @@ mod tests {
         assert!(Stat::parse(b"").is_none() && Stat::parse(b"42 (sh)").is_none());
     }
 
+    /// Both lines as the kernel wrote them.
+    #[test]
+    fn a_program_that_goes_on_without_its_main_thread_has_not_ended() {
+        let zombie = b"22 (par) Z 19 1 1 0 -1 4227148 29 0 0 0 0 0 0 0 20 0 1 0 19036729 0 0";
+        assert!(Stat::parse(zombie).unwrap().ended());
+        let writing = b"16 (svc) Z 1 1 1 0 -1 4227084 390 0 0 0 0 38 0 0 20 0 2 0 19036729 0 0";
+        assert!(!Stat::parse(writing).unwrap().ended());
+        let running = b"1 (sh) S 0 1 1 0 -1 4194560 390 0 0 0 0 38 0 0 20 0 1 0 19036729 0 0";
+        assert!(!Stat::parse(running).unwrap().ended());
+    }
+
     /// The kernel cuts names after 15 bytes. Whoever has one that is not text any
     /// more must not be missing from the list, or could hide on purpose.
     #[test]
@@ -765,6 +789,27 @@ mod tests {
         assert!(std::str::from_utf8(&comm).is_err(), "nothing was cut");
         let (name, start) = found.expect("it is listed");
         assert!(name.starts_with("a日本語日") && start.is_some(), "{name}");
+    }
+
+    /// Nobody but its owner and root may read what a zombie did with the disk, but that
+    /// is over, so there is nothing kept from us.
+    #[test]
+    fn a_zombie_has_ended_and_whoever_runs_has_not() {
+        let mut c = Collector::new().unwrap();
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s = c.sample().unwrap();
+            let ended = |pid| s.procs.iter().find(|p| p.key.pid == pid).unwrap().ended;
+            assert!(!ended(std::process::id() as i32));
+            if ended(pid) {
+                break;
+            }
+            assert!(Instant::now() < end, "it never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait().unwrap();
     }
 
     #[test]
