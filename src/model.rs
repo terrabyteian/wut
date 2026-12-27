@@ -770,6 +770,59 @@ mod tests {
     }
 
     #[test]
+    fn a_core_is_as_busy_as_the_share_of_its_time_that_it_worked() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut at = |i: u64, cores: [(u64, u64); 3]| {
+            let mut s = sample(t0 + TICK * i as u32, 0, 0, Vec::new());
+            let ticks = |(busy, total)| Ticks {
+                busy,
+                total,
+                interrupts: 0,
+            };
+            s.cores = cores.map(ticks).into();
+            m.sample(s, 0)
+        };
+        // What they did before we looked does not count.
+        at(0, [(900, 1000), (0, 1000), (500, 1000)]);
+        let v = at(1, [(905, 1025), (25, 1025), (500, 1025)]);
+        assert_eq!(v.cores, [0.2, 1.0, 0.0]);
+        close(Some(v.busy_cores()), 1.2);
+        close(Some(v.cpu()), 0.4);
+    }
+
+    #[test]
+    fn a_core_is_as_busy_as_it_was_in_the_last_second() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        // Idle for three seconds, and never again.
+        for i in 0..=20u64 {
+            let ms = 250 * i;
+            let s = sample(t0 + TICK * i as u32, ms, ms.saturating_sub(3000), vec![]);
+            let v = m.sample(s, 0);
+            let want = (ms.saturating_sub(3000) as f64 / 1000.0).min(1.0);
+            close(Some(v.cores[0]), want);
+        }
+    }
+
+    #[test]
+    fn our_own_use_is_that_of_the_last_ten_seconds() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut own_ms = 0;
+        let mut run = |samples: std::ops::Range<u32>, ms_each: u64| {
+            let mut v = View::default();
+            for i in samples {
+                own_ms += ms_each;
+                let s = sample(t0 + TICK * i, 250 * u64::from(i), 0, Vec::new());
+                v = m.sample(s, own_ms * MS);
+            }
+            Some(v.own)
+        };
+        // 50 ms of every 250, then 200 of them: for five seconds, and for ten.
+        close(run(0..60, 50), 0.2);
+        close(run(60..80, 200), 0.5);
+        close(run(80..100, 200), 0.8);
+    }
+
+    #[test]
     fn the_first_sample_claims_nothing() {
         let v =
             Model::new(true).sample(sample(Instant::now(), 0, 0, vec![raw(1, "a", Some(9))]), 0);
@@ -915,6 +968,21 @@ mod tests {
         assert_eq!(step(4, true, None), None);
         assert_eq!(step(5, true, Some(9_900_000)), None);
         assert_eq!(step(6, true, Some(9_900_250)), Some(1000.0));
+    }
+
+    #[test]
+    fn the_disk_use_of_a_process_is_what_it_reads_and_what_it_writes() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut at = |i: u64, read, written| {
+            let mut p = raw(1, "a", Some(0));
+            p.usage.as_mut().unwrap().disk = Some(Flow { read, written });
+            let v = m.sample(sample(t0 + TICK * i as u32, 250 * i, 0, vec![p]), 0);
+            v.procs[0].disk
+        };
+        assert_eq!(at(0, 70_000, 9000), None);
+        assert_eq!(at(1, 70_250, 9500), Some(3000.0));
+        // Over the last half second: 250 bytes read and 1500 written.
+        assert_eq!(at(2, 70_250, 10_500), Some(3500.0));
     }
 
     #[test]

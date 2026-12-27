@@ -65,3 +65,35 @@ fn transferred(words: &[u64; 64]) -> Flow {
         written: words[BYTES_WRITTEN],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_use_is_found_among_the_other_figures_of_a_coalition() {
+        // As in `struct coalition_resource_usage` of the XNU sources
+        // (osfmk/mach/coalition.h). No SDK has it.
+        let fields = [
+            ("tasks_started", 11),
+            ("tasks_exited", 12),
+            ("time_nonempty", 13),
+            ("cpu_time", 14),
+            ("interrupt_wakeups", 15),
+            ("platform_idle_wakeups", 16),
+            ("bytesread", 5000),
+            ("byteswritten", 300),
+            ("gpu_time", 17),
+            ("cpu_time_billed_to_me", 18),
+            ("cpu_time_billed_to_others", 19),
+            ("energy", 20),
+            ("logical_immediate_writes", 400),
+        ];
+        let mut words = [0; 64];
+        for (word, (_, value)) in words.iter_mut().zip(fields) {
+            *word = value;
+        }
+        let (read, written) = (5000, 300);
+        assert_eq!(transferred(&words), Flow { read, written });
+    }
+}
