@@ -244,6 +244,27 @@ struct Client {
     worked: u64,
 }
 
+impl Client {
+    /// Hands `add` what is new in its account. Returns whether it has one.
+    fn settle(
+        &mut self,
+        account: impl FnOnce() -> Option<u64>,
+        add: &mut impl FnMut(i32, u64),
+    ) -> bool {
+        let Some((pid, worked)) = self.pid.and_then(|pid| Some((pid, account()?))) else {
+            return false;
+        };
+        // A queue that was closed takes its time with it. What the others did
+        // meanwhile is lost then, rather than made up.
+        let more = worked.saturating_sub(self.worked);
+        self.worked = worked;
+        if more > 0 {
+            add(pid, more);
+        }
+        true
+    }
+}
+
 /// From `pid 418, WindowServer`.
 fn creator_pid(creator: &str) -> Option<i32> {
     creator
@@ -278,19 +299,8 @@ impl Registry {
     }
 
     pub fn disk(&self) -> Option<Flow> {
-        self.drives
-            .iter()
-            .filter_map(|d| {
-                let s = d.property("Statistics")?;
-                Some(Flow {
-                    read: s.number("Bytes (Read)")?,
-                    written: s.number("Bytes (Write)")?,
-                })
-            })
-            .reduce(|a, b| Flow {
-                read: a.read + b.read,
-                written: a.written + b.written,
-            })
+        let statistics = |d: &Entry| d.property("Statistics");
+        transferred(self.drives.iter().filter_map(statistics))
     }
 
     /// Hands `add` pids, and for how many nanoseconds a GPU has worked for them since
@@ -320,16 +330,7 @@ impl Registry {
                 }
             });
             let account = || sum(&entry.property_named(usage)?, time);
-            if let Some((pid, worked)) = client.pid.and_then(|pid| Some((pid, account()?))) {
-                told = true;
-                // A queue that was closed takes its time with it. What the others did
-                // meanwhile is lost then, rather than made up.
-                let more = worked.saturating_sub(client.worked);
-                client.worked = worked;
-                if more > 0 {
-                    add(pid, more);
-                }
-            }
+            told |= client.settle(account, &mut add);
             current.insert(id, client);
         }
         self.clients = current;
@@ -340,15 +341,33 @@ impl Registry {
     /// nothing: it is about the time since anybody last asked, so with two programs
     /// asking, both get nonsense.
     pub fn gpu(&self) -> Option<Gpu> {
-        self.gpus.iter().find_map(|g| {
-            let s = g.property("PerformanceStatistics")?;
-            Some(Gpu {
-                busy: (s.number("Device Utilization %")? as f64 / 100.0).min(1.0),
-                memory: s.number("In use system memory").unwrap_or(0),
-                memory_total: None,
+        self.gpus
+            .iter()
+            .find_map(|g| load(&g.property("PerformanceStatistics")?))
+    }
+}
+
+/// By all drives together, from the statistics of each.
+fn transferred(drives: impl Iterator<Item = Cf>) -> Option<Flow> {
+    drives
+        .filter_map(|s| {
+            Some(Flow {
+                read: s.number("Bytes (Read)")?,
+                written: s.number("Bytes (Write)")?,
             })
         })
-    }
+        .reduce(|a, b| Flow {
+            read: a.read + b.read,
+            written: a.written + b.written,
+        })
+}
+
+fn load(statistics: &Cf) -> Option<Gpu> {
+    Some(Gpu {
+        busy: (statistics.number("Device Utilization %")? as f64 / 100.0).min(1.0),
+        memory: statistics.number("In use system memory").unwrap_or(0),
+        memory_total: None,
+    })
 }
 
 /// `(logical cpu id, cluster type)`, e.g. `(12, "P")`.

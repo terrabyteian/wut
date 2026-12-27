@@ -55,9 +55,13 @@ impl Coalitions {
         let mut words = [0u64; 64];
         // SAFETY: the kernel writes at most the size we pass.
         let rc = unsafe { self.info?(id, words.as_mut_ptr().cast(), size_of_val(&words)) };
-        (rc == 0).then(|| Flow {
-            read: words[BYTES_READ],
-            written: words[BYTES_WRITTEN],
-        })
+        (rc == 0).then(|| transferred(&words))
+    }
+}
+
+fn transferred(words: &[u64; 64]) -> Flow {
+    Flow {
+        read: words[BYTES_READ],
+        written: words[BYTES_WRITTEN],
     }
 }

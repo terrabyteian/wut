@@ -250,18 +250,7 @@ impl Collector {
             );
             let states = libc::CPU_STATE_MAX as usize;
             let raw = std::slice::from_raw_parts(info.cast::<u32>(), count as usize * states);
-            let ticks = raw
-                .chunks_exact(states)
-                .map(|c| {
-                    let total: u64 = c.iter().map(|&t| u64::from(t)).sum();
-                    let idle = u64::from(c[libc::CPU_STATE_IDLE as usize]);
-                    Ticks {
-                        busy: total - idle,
-                        total,
-                        interrupts: 0, // part of kernel_task
-                    }
-                })
-                .collect();
+            let ticks = ticks(raw);
             #[allow(deprecated)] // as above
             let task = libc::mach_task_self();
             libc::vm_deallocate(task, info as usize, len as usize * size_of::<i32>());
@@ -284,20 +273,9 @@ impl Collector {
             ensure!(rc == 0, "host_statistics64 failed ({rc})");
             vm
         };
-        let bytes = |pages: u32| u64::from(pages) * self.page;
-        let swap: Option<libc::xsw_usage> = sysctl(c"vm.swapusage");
-        Ok(Memory {
-            total: self.total_memory,
-            app: bytes(vm.internal_page_count.saturating_sub(vm.purgeable_count)),
-            wired: bytes(vm.wire_count),
-            compressed: bytes(vm.compressor_page_count),
-            swap_used: swap.map_or(0, |s| s.xsu_used),
-            pressure: match sysctl::<c_int>(c"kern.memorystatus_vm_pressure_level") {
-                Some(4) => Pressure::Critical,
-                Some(2) => Pressure::Warning,
-                _ => Pressure::Normal,
-            },
-        })
+        let swap = sysctl(c"vm.swapusage");
+        let level = sysctl(c"kern.memorystatus_vm_pressure_level");
+        Ok(split(self.total_memory, self.page, &vm, swap, level))
     }
 
     fn procs(&mut self, cores: &[Ticks]) -> Result<Vec<RawProc>> {
@@ -308,19 +286,13 @@ impl Collector {
         if self.tells_gpu_use {
             let known = &mut self.known;
             let all = &mut self.gpu_ns;
-            self.registry.gpu_work(|pid, ns| {
-                *all += ns;
-                if let Some(k) = known.get_mut(&pid) {
-                    k.gpu_ns += ns;
-                }
-            });
+            self.registry
+                .gpu_work(|pid, ns| credit(known, all, pid, ns));
         }
         let mut all = std::mem::take(&mut self.known);
         self.unsettled = false;
         let mut out = Vec::with_capacity(all.len());
-        // Per coalition, how many members there are, and whether we may read one.
-        let mut members: Map<u64, (usize, bool)> = Map::default();
-        let mut hidden = Vec::new();
+        let mut services = Services::default();
         for known in all.values_mut() {
             let key = known.entry.key;
             self.identify(known, now);
@@ -343,12 +315,7 @@ impl Collector {
             let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
             self.unsettled |= !known.confirmed;
             if let Some(id) = known.coalition {
-                let (count, readable) = members.entry(id).or_default();
-                *count += 1;
-                *readable |= !refused;
-                if refused && fresh {
-                    hidden.push((out.len(), id));
-                }
+                services.add(out.len(), id, refused, fresh);
             }
             out.push(RawProc {
                 key,
@@ -361,26 +328,17 @@ impl Collector {
         }
         self.known = all;
         self.quiet = quiet;
-        // Nothing says how a coalition's disk use divides, but most have one member.
-        for (at, id) in hidden {
-            if members.get(&id) == Some(&(1, false)) {
-                out[at].service_disk = self.coalitions.disk(id);
-            }
+        for (at, id) in services.alone() {
+            out[at].service_disk = self.coalitions.disk(id);
         }
         Ok(out)
-    }
-
-    /// CPU times come in Mach time units: 125/3 ns each on Apple Silicon.
-    /// Taking them for nanoseconds would under-report CPU about 42 times.
-    fn nanoseconds(&self, ticks: u64) -> u64 {
-        (u128::from(ticks) * u128::from(self.timebase.0) / u128::from(self.timebase.1)) as u64
     }
 
     /// What anybody may know. Disk use is not part of it.
     fn hidden_usage(&self, pid: i32) -> Option<Usage> {
         let (ticks, footprint) = self.ledgers.as_ref()?.of(pid)?;
         Some(Usage {
-            cpu_ns: self.nanoseconds(ticks),
+            cpu_ns: nanoseconds(self.timebase, ticks),
             footprint,
             disk: None,
         })
@@ -396,15 +354,7 @@ impl Collector {
             }
             r
         };
-
-        let usage = Usage {
-            cpu_ns: self.nanoseconds(r.ri_user_time + r.ri_system_time),
-            footprint: r.ri_phys_footprint,
-            disk: Some(Flow {
-                read: r.ri_diskio_bytesread,
-                written: r.ri_diskio_byteswritten,
-            }),
-        };
+        let usage = used(self.timebase, &r);
         Some((usage, u128::from_ne_bytes(r.ri_uuid)))
     }
 
@@ -531,6 +481,98 @@ impl Collector {
         } else {
             parse_args(&self.args_buf[..len])
         }
+    }
+}
+
+/// One core after the other, how long each has been in every `CPU_STATE_*`.
+fn ticks(raw: &[u32]) -> Vec<Ticks> {
+    let (cores, _) = raw.as_chunks::<{ libc::CPU_STATE_MAX as usize }>();
+    cores
+        .iter()
+        .map(|c| {
+            let total: u64 = c.iter().map(|&t| u64::from(t)).sum();
+            let idle = u64::from(c[libc::CPU_STATE_IDLE as usize]);
+            Ticks {
+                busy: total - idle,
+                total,
+                interrupts: 0, // part of kernel_task
+            }
+        })
+        .collect()
+}
+
+/// `total` is in bytes, `level` what the kernel calls the memory pressure.
+fn split(
+    total: u64,
+    page: u64,
+    vm: &libc::vm_statistics64,
+    swap: Option<libc::xsw_usage>,
+    level: Option<c_int>,
+) -> Memory {
+    let bytes = |pages: u32| u64::from(pages) * page;
+    Memory {
+        total,
+        app: bytes(vm.internal_page_count.saturating_sub(vm.purgeable_count)),
+        wired: bytes(vm.wire_count),
+        compressed: bytes(vm.compressor_page_count),
+        swap_used: swap.map_or(0, |s| s.xsu_used),
+        pressure: match level {
+            Some(4) => Pressure::Critical,
+            Some(2) => Pressure::Warning,
+            _ => Pressure::Normal,
+        },
+    }
+}
+
+/// Puts what a GPU did down to a process, if we know it, and to `all` of them.
+fn credit(known: &mut Map<i32, Known>, all: &mut u64, pid: i32, ns: u64) {
+    *all += ns;
+    if let Some(k) = known.get_mut(&pid) {
+        k.gpu_ns += ns;
+    }
+}
+
+/// Finds the processes that a coalition's disk use can be put down to. Nothing says
+/// how that divides, but most have one member.
+#[derive(Default)]
+struct Services {
+    /// Per coalition, how many members there are, and whether we may read one.
+    members: Map<u64, (usize, bool)>,
+    /// Where in the list those are that we may not read, and the coalition of each.
+    hidden: Vec<(usize, u64)>,
+}
+
+impl Services {
+    fn add(&mut self, at: usize, id: u64, refused: bool, fresh: bool) {
+        let (count, readable) = self.members.entry(id).or_default();
+        *count += 1;
+        *readable |= !refused;
+        if refused && fresh {
+            self.hidden.push((at, id));
+        }
+    }
+
+    fn alone(self) -> impl Iterator<Item = (usize, u64)> {
+        let Services { members, hidden } = self;
+        let alone = move |(_, id): &(usize, u64)| members.get(id) == Some(&(1, false));
+        hidden.into_iter().filter(alone)
+    }
+}
+
+/// CPU times come in Mach time units: 125/3 ns each on Apple Silicon.
+/// Taking them for nanoseconds would under-report CPU about 42 times.
+fn nanoseconds(timebase: (u64, u64), ticks: u64) -> u64 {
+    (u128::from(ticks) * u128::from(timebase.0) / u128::from(timebase.1)) as u64
+}
+
+fn used(timebase: (u64, u64), r: &libc::rusage_info_v2) -> Usage {
+    Usage {
+        cpu_ns: nanoseconds(timebase, r.ri_user_time + r.ri_system_time),
+        footprint: r.ri_phys_footprint,
+        disk: Some(Flow {
+            read: r.ri_diskio_bytesread,
+            written: r.ri_diskio_byteswritten,
+        }),
     }
 }
 
@@ -703,13 +745,15 @@ fn space() -> Option<(u64, u64)> {
         let mut s: libc::statfs = std::mem::zeroed();
         (libc::statfs(c"/System/Volumes/Data".as_ptr(), &mut s) == 0
             || libc::statfs(c"/".as_ptr(), &mut s) == 0)
-            .then(|| {
-                (
-                    s.f_bavail * u64::from(s.f_bsize),
-                    s.f_blocks * u64::from(s.f_bsize),
-                )
-            })
+            .then(|| free_and_total(&s))
     }
+}
+
+fn free_and_total(s: &libc::statfs) -> (u64, u64) {
+    (
+        s.f_bavail * u64::from(s.f_bsize),
+        s.f_blocks * u64::from(s.f_bsize),
+    )
 }
 
 /// Per-interface byte counts, unwrapped.
@@ -736,20 +780,25 @@ impl NetCounters {
             let physical = |&i: &c_int| interface(i).is_some_and(|d| is_physical(&d.name));
             self.physical = (1..=highest?).filter(physical).collect();
         }
-        for &index in &self.physical {
+        for at in 0..self.physical.len() {
+            let index = self.physical[at];
             let Some(data) = interface(index) else {
                 continue;
             };
-            let now = Flow {
-                read: data.data.ifi_ibytes,
-                written: data.data.ifi_obytes,
-            };
-            if let Some(last) = self.last.insert(index, now) {
-                self.total.read += advance(last.read, now.read);
-                self.total.written += advance(last.written, now.written);
-            }
+            self.count(index, &data.data);
         }
         Some(self.total)
+    }
+
+    fn count(&mut self, index: c_int, data: &libc::if_data64) {
+        let now = Flow {
+            read: data.ifi_ibytes,
+            written: data.ifi_obytes,
+        };
+        if let Some(last) = self.last.insert(index, now) {
+            self.total.read += advance(last.read, now.read);
+            self.total.written += advance(last.written, now.written);
+        }
     }
 }
 
