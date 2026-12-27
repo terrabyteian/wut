@@ -2181,6 +2181,18 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn the_question_says_which_key_does_what() {
+        for (w, h) in PHONES_TOO {
+            let s = question(&[("me", "/a")], w, h);
+            for (key, what) in [("y", "ask it to quit"), ("f", "force it")] {
+                let before = s.lines().find_map(|l| Some(l.split_once(what)?.0));
+                let last = before.and_then(|b| b.split_whitespace().last());
+                assert_eq!(last, Some(key), "{what} at {w}×{h} in\n{s}");
+            }
+        }
+    }
+
     /// However many there are, and however long their names.
     #[test]
     fn a_long_list_leaves_room_for_the_choices() {

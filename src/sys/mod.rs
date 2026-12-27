@@ -292,7 +292,7 @@ pub struct Fan {
 pub mod tests {
     use super::*;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     /// Something for tests to start. A program of the system's would not always do:
@@ -301,6 +301,43 @@ pub mod tests {
     #[ignore = "only waits"]
     fn waits() {
         std::thread::sleep(Duration::from_secs(10));
+    }
+
+    /// Somebody to signal: gone with the test, however that ends.
+    pub struct Sleeper(Child);
+
+    impl Sleeper {
+        pub fn start() -> (Self, ProcKey) {
+            let mut command = Command::new("/bin/sleep");
+            let child = command.arg("60").stdout(Stdio::null()).spawn().unwrap();
+            let pid = child.id() as i32;
+            let sleeper = Sleeper(child);
+            let start_us = started(pid).unwrap();
+            (sleeper, ProcKey { pid, start_us })
+        }
+
+        pub fn runs(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+
+        /// The signal that it ends by, and soon.
+        #[track_caller]
+        pub fn ended_by(&mut self) -> Option<i32> {
+            use std::os::unix::process::ExitStatusExt;
+            let end = Instant::now() + Duration::from_secs(5);
+            while self.runs() {
+                assert!(Instant::now() < end, "still running");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.wait().unwrap().signal()
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// A file of its own: macOS gives one with several names the name that was looked up
