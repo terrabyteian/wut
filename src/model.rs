@@ -740,7 +740,7 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::sys::{RawProc, Usage};
 
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// `busy_ms` is per core, cumulative, on a two-core machine.
-    fn sample(at: Instant, elapsed_ms: u64, busy_ms: u64, procs: Vec<RawProc>) -> Sample {
+    pub fn sample(at: Instant, elapsed_ms: u64, busy_ms: u64, procs: Vec<RawProc>) -> Sample {
         let t = Ticks {
             busy: busy_ms,
             total: elapsed_ms,

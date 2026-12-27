@@ -227,6 +227,11 @@ pub struct App {
     key_at: Option<Instant>,
 }
 
+/// Whether this key ends wut whatever is on the screen, a question or a half-typed filter.
+pub fn always_quits(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 impl App {
     pub fn new(host: Host, interval_ms: u64) -> Self {
         App {
@@ -523,9 +528,11 @@ impl App {
 
     /// `now` is when the key was read.
     pub fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if always_quits(&key) {
+            return Action::Quit;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('z') if ctrl => {
                 if let Some(c) = &mut self.confirm {
                     c.seen = None; // the shell takes the screen
