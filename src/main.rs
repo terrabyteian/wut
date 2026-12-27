@@ -344,7 +344,10 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
     for g in groups {
         let cpu = sum(g.cpu.map(percent), g.partial.cpu);
         let gpu = sum(g.gpu.map(percent), g.partial.gpu);
-        let memory = sum(g.memory.map(bytes), g.partial.memory);
+        let memory = match g.memory {
+            Some(m) if g.memory_estimated => format!("~{}", bytes(m)),
+            m => sum(m.map(bytes), g.partial.memory),
+        };
         let disk = g.disk.map(|d| format!("{}/s", decimal(d)));
         let disk = sum(disk, g.partial.disk);
         writeln!(
@@ -421,6 +424,20 @@ mod tests {
         assert_eq!(row(&known), ">=50.0% >=25.0% >=100 MB >=2.0 MB/s 2 svc");
         known.gpu = None;
         assert_eq!(row(&known), ">=50.0% - >=100 MB >=2.0 MB/s 2 svc");
+    }
+
+    #[test]
+    fn the_report_marks_memory_that_may_be_counted_twice() {
+        let mut procs = vec![
+            app::tests::proc(7, "svc", 0.5, 99 << 10),
+            app::tests::proc(8, "svc", 0.0, 512),
+        ];
+        procs[0].memory_estimated = true;
+        procs[1].withheld.memory = true;
+        let t = text(&View::of(procs));
+        let row = t.lines().last().unwrap();
+        // In its column, with room to spare for the largest there is.
+        assert_eq!(&row[19..28], " ~99.5 GB", "{t}");
     }
 
     #[test]

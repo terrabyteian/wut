@@ -325,6 +325,7 @@ impl Collector {
                 ended: usage.is_none() && self.ended(key.pid),
                 service_disk: None,
                 gpu_ns: self.tells_gpu_use.then_some(known.gpu_ns),
+                footing: Footing::Sure,
             });
         }
         self.known = all;

@@ -17,6 +17,7 @@ use super::drm::{Drm, Opened};
 use super::inherit::{settle, Account, Tally};
 use super::nvml::Nvml;
 use super::quiet::{Quiet, Reading};
+use super::sharing::{self, Held, Holder, Sharing};
 use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
@@ -32,6 +33,8 @@ const SPACE_EVERY: Duration = Duration::from_secs(2);
 /// An answer older than this no longer counts: the volume has stopped answering.
 const SPACE_HOLDS: Duration = Duration::from_secs(6);
 const PF_KTHREAD: u64 = 0x0020_0000;
+/// Was forked, and has not started a program of its own.
+const PF_FORKNOEXEC: u64 = 0x40;
 /// The main thread is on its way out or gone. Others can still be running.
 const PF_EXITING: u64 = 0x4;
 
@@ -45,6 +48,8 @@ struct Known {
     ended: bool,
     /// The disk use in here is its own, without that of children it has collected.
     usage: Option<Reading<Usage>>,
+    /// As of when `usage` was read. `None` if it has memory and we cannot see how much.
+    held: Option<Held>,
     io: Account,
     cards: Opened,
     /// What the cards have done for it since we first saw it.
@@ -60,6 +65,15 @@ impl Known {
     }
 }
 
+impl Holder for Known {
+    fn key(&self) -> ProcKey {
+        self.key
+    }
+    fn held(&self) -> Held {
+        self.held.unwrap_or_default()
+    }
+}
+
 pub struct Collector {
     page: u64,
     home: String,
@@ -67,6 +81,8 @@ pub struct Collector {
     known: Map<i32, Known>,
     /// Who was there in the last sample and is not in this one.
     gone: Map<i32, Account>,
+    sharing: Sharing,
+    rollups: Rollups,
     users: Map<u32, Arc<str>>,
     /// Block device or interface name → whether it is real hardware.
     drives: Map<String, bool>,
@@ -95,6 +111,8 @@ impl Collector {
             home,
             known: Map::default(),
             gone: Map::default(),
+            sharing: Sharing::default(),
+            rollups: Rollups::start()?,
             users: Map::default(),
             drives: Map::default(),
             links: Map::default(),
@@ -166,6 +184,7 @@ impl Collector {
         self.generation += 1;
         let mut all = std::mem::take(&mut self.known);
         let mut out = Vec::with_capacity(all.len() + 16);
+        let mut forked = Vec::new();
         let mut drm = std::mem::take(&mut self.drm);
         drm.begin();
         let mut nvidia: Map<i32, u64> = Map::default();
@@ -201,6 +220,9 @@ impl Collector {
             } else {
                 self.nvidia_tells
             };
+            if known.held.is_some_and(|h| h.forked) {
+                forked.push(pid);
+            }
             out.push(RawProc {
                 key: known.key,
                 identity: known.identity.clone(),
@@ -209,6 +231,10 @@ impl Collector {
                 ended: known.ended,
                 service_disk: None,
                 gpu_ns: told.then_some(known.gpu_ns),
+                footing: match known.held {
+                    Some(_) => Footing::Sure,
+                    None => Footing::Refused,
+                },
             });
         }
         all.retain(|pid, k| {
@@ -231,6 +257,21 @@ impl Collector {
             },
         );
         self.gone.clear();
+        for (id, took, told) in self.rollups.told.try_iter() {
+            self.sharing.take(now, id, took, told);
+        }
+        let asks = self
+            .sharing
+            .settle(now, &all, &forked, |k, bytes, footing| {
+                let row = &mut out[k.row];
+                row.footing = footing;
+                if let Some(usage) = &mut row.usage {
+                    usage.footprint = bytes;
+                }
+            });
+        for ask in asks {
+            let _ = self.rollups.ask.send(ask);
+        }
         self.known = all;
         self.drm = drm;
         self.quiet = quiet;
@@ -282,6 +323,7 @@ impl Collector {
                         confirmed: false,
                         ended: false,
                         usage: None,
+                        held: None,
                         io: Account::new(key.start_us),
                         cards: Opened::default(),
                         gpu_ns: 0,
@@ -303,7 +345,8 @@ impl Collector {
             let usage = match last {
                 Some(last) if same && last.cpu_ns == cpu_ns && !quiet.sweeping() => last,
                 _ => {
-                    let mut usage = self.usage(pid, cpu_ns, files);
+                    let (mut usage, held) = self.usage(pid, &stat, files);
+                    known.held = held;
                     usage.disk = usage.disk.map(|disk| {
                         let faults = stat.collected_faults;
                         known.io.read(Tally { disk, faults }, self.generation)
@@ -318,23 +361,31 @@ impl Collector {
         usage
     }
 
-    fn usage(&self, pid: i32, cpu_ns: u64, files: &mut Files) -> Usage {
+    fn usage(&self, pid: i32, stat: &Stat, files: &mut Files) -> (Usage, Option<Held>) {
         let mut text = std::mem::take(&mut files.other);
-        // Resident minus shared: pages of libraries and shared buffers would
-        // otherwise count once per process, and an app's total would be fiction.
-        let private = files.read_of(pid, "statm", &mut text).and_then(|s| {
-            let mut f = s.split_ascii_whitespace().skip(1).map(str::parse::<u64>);
-            let (resident, shared) = (f.next()?.ok()?, f.next()?.ok()?);
-            Some(resident.saturating_sub(shared) * self.page)
-        });
+        let statm = files.read_of(pid, "statm", &mut text).and_then(statm);
+        let held = match statm {
+            Some((private, code)) => Some(Held {
+                private: private * self.page,
+                code,
+                forked: stat.flags & PF_FORKNOEXEC != 0,
+                parent: stat.ppid,
+                session: stat.session,
+                faults: stat.faults,
+            }),
+            // It works in the memory of the kernel and has none of its own.
+            None if stat.flags & PF_KTHREAD != 0 => Some(Held::default()),
+            None => None,
+        };
         let usage = Usage {
-            cpu_ns,
-            footprint: private.unwrap_or(0),
+            cpu_ns: stat.cpu_ns(),
+            // Without what others can have too; `sharing` does the rest.
+            footprint: held.map_or(0, |h| h.private),
             // Only the owner and root may read this one.
             disk: files.read_of(pid, "io", &mut text).and_then(process_io),
         };
         files.other = text;
-        usage
+        (usage, held)
     }
 
     fn identity(&mut self, pid: i32, stat: &Stat) -> Identity {
@@ -419,6 +470,40 @@ impl Collector {
     }
 }
 
+/// Reads what processes share, on a thread of its own: with a large process that takes
+/// too long for a sample to wait for.
+struct Rollups {
+    ask: std::sync::mpsc::Sender<sharing::Ask>,
+    /// The number of who was asked about, and how long that took.
+    told: std::sync::mpsc::Receiver<(i32, Nanos, Vec<Told>)>,
+}
+
+type Told = (ProcKey, Option<sharing::Reading>);
+
+impl Rollups {
+    fn start() -> Result<Self> {
+        let (ask, asked) = std::sync::mpsc::channel::<sharing::Ask>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let read = move || {
+            let (mut files, mut buf) = (Files::default(), Vec::new());
+            for (id, whom) in asked {
+                let start = Instant::now();
+                let mut one = |key: ProcKey| {
+                    let text = files.read_of(key.pid, "smaps_rollup", &mut buf);
+                    (key, text.and_then(sharing::Reading::parse))
+                };
+                let all = whom.into_iter().map(&mut one).collect();
+                let took = start.elapsed().as_nanos() as Nanos;
+                if tell.send((id, took, all)).is_err() {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new().spawn(read)?;
+        Ok(Rollups { ask, told })
+    }
+}
+
 /// Reads small files of /proc over and over, into the same memory. It leaves out
 /// what `fs::read_to_string` does to find out how much there is to read: /proc
 /// does not say, and the questions cost as much as the answer.
@@ -495,6 +580,7 @@ fn arguments(cmdline: &[u8]) -> Vec<String> {
 struct Stat<'a> {
     comm: Cow<'a, str>,
     ppid: i32,
+    session: i32,
     flags: u64,
     /// Page faults that needed no disk: its own, and those of children it has collected.
     faults: u64,
@@ -520,6 +606,7 @@ impl<'a> Stat<'a> {
         Some(Stat {
             comm: String::from_utf8_lossy(line.get(open + 1..close)?),
             ppid: f.get(1)?.parse().ok()?,
+            session: f.get(3)?.parse().ok()?,
             flags: n(9)?,
             faults: n(10)?,
             collected_faults: n(11)?,
@@ -637,6 +724,16 @@ fn pressure(available: u64, total: u64, psi: Option<&str>) -> Pressure {
     } else {
         Pressure::Normal
     }
+}
+
+/// Pages that are not of files or meant to be shared, and pages of code. Pages of
+/// libraries and shared buffers would count once per process, and an app's total would be
+/// fiction. `None` if there is no memory to speak of: that is how it looks when a process
+/// has ended, but also when only its main thread has.
+fn statm(text: &str) -> Option<(u64, u64)> {
+    let mut f = text.split_ascii_whitespace().map(|n| n.parse::<u64>().ok());
+    let (size, resident, shared, code) = (f.next()??, f.next()??, f.next()??, f.next()??);
+    (size > 0).then_some((resident.saturating_sub(shared), code))
 }
 
 fn process_io(io: &str) -> Option<Flow> {
@@ -849,11 +946,11 @@ mod tests {
 
     #[test]
     fn stat_survives_names_with_spaces_and_parentheses() {
-        let line = b"42 (a) b (c) S 7 42 42 0 -1 2097152 1 2 3 4 150 50 9 9 20 0 1 0 12345 1 1";
+        let line = b"42 (a) b (c) S 7 42 41 0 -1 2097152 1 2 3 4 150 50 9 9 20 0 1 0 12345 1 1";
         let s = Stat::parse(line).unwrap();
         assert_eq!(
-            (&*s.comm, s.ppid, s.cpu, s.start),
-            ("a) b (c", 7, 200, 12345)
+            (&*s.comm, s.ppid, s.session, s.cpu, s.start),
+            ("a) b (c", 7, 41, 200, 12345)
         );
         assert_eq!((s.faults, s.collected_faults), (1, 2));
         assert!(s.flags & PF_KTHREAD != 0);
@@ -909,13 +1006,325 @@ mod tests {
             let s = c.sample().unwrap();
             let ended = |pid| s.procs.iter().find(|p| p.key.pid == pid).unwrap().ended;
             assert!(!ended(std::process::id() as i32));
-            if ended(pid) {
+            // Its memory goes a moment after it is said to end, and is unknown then, not 0.
+            let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+            if ended(pid) && p.footing == Footing::Refused {
                 break;
             }
             assert!(Instant::now() < end, "it never ended");
             std::thread::sleep(Duration::from_millis(20));
         }
         child.wait().unwrap();
+    }
+
+    const SHARED: usize = 64 << 20;
+    /// What a worker writes to of that, and as much again that it gets for itself.
+    const PART: usize = 48 << 20;
+    const FORKS: usize = 5;
+
+    /// For the tests below to start: holds memory, shares it with the workers it forks, and
+    /// says so. What happens then depends on `WUT_FORKS`:
+    /// - `rewrite`: after a line of input a worker writes to much of what it shares.
+    /// - `grow`: it also gets memory of its own, in large pages if there are any.
+    /// - `replace`: workers end after a while, and others take their place.
+    #[test]
+    #[ignore = "only waits"]
+    fn forks_and_waits() {
+        let does = std::env::var("WUT_FORKS").unwrap_or_default();
+        let (grows, replaces) = (does == "grow", does == "replace");
+        end_with_parent();
+        let mut held = vec![1_u8; SHARED];
+        let mut pipe = [0; 2];
+        // SAFETY: the workers only make system calls and write to memory that is theirs, so
+        // it does not matter that the other threads of the tests are not there.
+        let fork = |n: usize, held: &mut [u8], pipe: [i32; 2]| unsafe {
+            if libc::fork() != 0 {
+                return;
+            }
+            end_with_parent();
+            if replaces {
+                libc::usleep(500_000 + n as u32 % 4 * 200_000);
+                libc::_exit(0);
+            }
+            if n == 0 && libc::read(pipe[0], [0_u8].as_mut_ptr().cast(), 1) == 1 {
+                let fill = |at: *mut u8| (0..PART).step_by(4096).for_each(|i| at.add(i).write(2));
+                if grows {
+                    let (prot, flags) = (
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    );
+                    let new = libc::mmap(std::ptr::null_mut(), PART, prot, flags, -1, 0);
+                    if new == libc::MAP_FAILED {
+                        libc::_exit(1);
+                    }
+                    libc::madvise(new, PART, libc::MADV_HUGEPAGE);
+                    fill(new.cast());
+                }
+                fill(held.as_mut_ptr());
+            }
+            loop {
+                libc::pause();
+            }
+        };
+        // SAFETY: room for the two values it writes.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        (0..FORKS).for_each(|n| fork(n, &mut held, pipe));
+        println!("\nforked");
+        if replaces {
+            for n in 0..usize::MAX {
+                // SAFETY: it may be told nothing about who has ended.
+                unsafe { libc::wait(std::ptr::null_mut()) };
+                fork(n, &mut held, pipe);
+            }
+        }
+        let wait = || std::io::stdin().read_line(&mut String::new());
+        let _ = wait();
+        // SAFETY: one byte of a string.
+        unsafe { libc::write(pipe[1], c"x".as_ptr().cast(), 1) };
+        let _ = wait();
+    }
+
+    /// Ends the calling process with its parent, or at least some time later.
+    fn end_with_parent() {
+        // SAFETY: plain system calls.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            libc::alarm(120);
+        }
+    }
+
+    /// For the test below to start: its child goes on without a main thread.
+    #[test]
+    #[ignore = "only waits"]
+    fn forks_one_without_its_main_thread() {
+        extern "C" fn stay(_: *mut libc::c_void) -> *mut libc::c_void {
+            end_with_parent();
+            loop {
+                // SAFETY: no preconditions.
+                unsafe { libc::pause() };
+            }
+        }
+        // SAFETY: the child has one thread, which is its main thread. It starts another,
+        // which the C library allows after a fork, and leaves without cleaning up.
+        unsafe {
+            if libc::fork() == 0 {
+                let mut thread = std::mem::zeroed();
+                let null = std::ptr::null();
+                let no = libc::pthread_create(&mut thread, null, stay, std::ptr::null_mut());
+                if no != 0 {
+                    libc::_exit(1);
+                }
+                libc::syscall(libc::SYS_exit, 0);
+            }
+        }
+        println!("\nforked");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    /// Its memory is there, but the kernel shows zeros.
+    #[test]
+    fn memory_of_a_program_without_its_main_thread_is_unknown_and_not_zero() {
+        let test = "sys::linux::tests::forks_one_without_its_main_thread";
+        let helper = helper(test, "").expect("it starts");
+        let pid = helper.0.id() as i32;
+        let mut c = Collector::new().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s = c.sample().unwrap();
+            let p = s.procs.iter().find(|p| p.identity.ppid == pid);
+            let p = p.expect("it runs on");
+            assert!(!p.ended);
+            if p.footing == Footing::Refused {
+                break;
+            }
+            assert!(Instant::now() < end, "shown as {:?}", p.usage);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn private_memory_is_what_is_resident_and_not_shared() {
+        assert_eq!(
+            statm("105868 103823 657 1487 0 103210 0\n"),
+            Some((103_166, 1487))
+        );
+        assert_eq!(statm("0 0 0 0 0 0 0\n"), None);
+        assert_eq!(statm(""), None);
+    }
+
+    /// Kills it and waits for it, however the test ends.
+    struct Helper(std::process::Child);
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = (self.0.kill(), self.0.wait());
+        }
+    }
+
+    /// Runs one of the ignored tests here as a program of its own, until it has forked.
+    fn helper(test: &str, does: &str) -> Option<Helper> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env("RUST_TEST_THREADS", "1")
+            .env("WUT_FORKS", does)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut helper = Helper(child);
+        let says = BufReader::new(helper.0.stdout.take().unwrap()).lines();
+        let told = says.map_while(Result::ok).any(|l| l == "forked");
+        told.then_some(helper)
+    }
+
+    /// What is shown of one `forks_and_waits`.
+    #[derive(Debug)]
+    struct Shown {
+        mb: u64,
+        marked: bool,
+        /// Of each process, if it is known.
+        each: Vec<Option<u64>>,
+    }
+
+    impl Shown {
+        fn is_near(&self, mb: usize) -> bool {
+            let mb = mb as u64 >> 20;
+            (mb * 9 / 10..mb * 5 / 4).contains(&self.mb)
+        }
+    }
+
+    /// Some of those, and wut as far as it goes without a screen.
+    struct Watch(Vec<Helper>, Collector, crate::model::Model);
+
+    impl Watch {
+        fn new(does: &[&str]) -> Option<Self> {
+            let test = "sys::linux::tests::forks_and_waits";
+            let helpers = does.iter().map(|does| helper(test, does)).collect();
+            let Some(helpers): Option<Vec<Helper>> = helpers else {
+                eprintln!("not tested: no room for {SHARED} bytes and {FORKS} processes");
+                return None;
+            };
+            let rollup = format!("/proc/{}/smaps_rollup", helpers[0].0.id());
+            if !fs::read_to_string(rollup).is_ok_and(|r| r.contains("Pss_Anon:")) {
+                eprintln!("not tested: this kernel does not say what is shared");
+                return None;
+            }
+            let model = crate::model::Model::new(true);
+            Some(Watch(helpers, Collector::new().unwrap(), model))
+        }
+
+        fn sample(&mut self) -> Vec<Shown> {
+            std::thread::sleep(Duration::from_millis(100));
+            let v = self.2.sample(self.1.sample().unwrap(), 0);
+            let one = |h: &Helper| {
+                let pid = h.0.id() as i32;
+                let ours = |p: &crate::model::Proc| p.key.pid == pid || p.identity.ppid == pid;
+                // One that has ended loses its arguments before its parent collects it, and
+                // is then in an app of its own.
+                let all = crate::model::group(&v.procs, ours);
+                let each = all.iter().flat_map(|g| &g.members);
+                let each = each.map(|&i| v.procs[i as usize].memory);
+                Shown {
+                    mb: all.iter().filter_map(|g| g.memory).sum::<u64>() >> 20,
+                    marked: all.iter().any(|g| g.memory_estimated),
+                    each: each.map(|m| Some(m? >> 20)).collect(),
+                }
+            };
+            self.0.iter().map(one).collect()
+        }
+
+        /// Whether the machine has left the memory alone, as it does if there is enough.
+        fn had_room(&self) -> bool {
+            let room = self.0.iter().all(|h| {
+                let status = fs::read_to_string(format!("/proc/{}/status", h.0.id()));
+                let status = status.unwrap_or_default();
+                let swap = status.lines().find_map(|l| l.strip_prefix("VmSwap:"));
+                swap.is_some_and(|s| s.trim() == "0 kB")
+            });
+            if !room {
+                eprintln!("not tested: some of it is in swap, or has been killed");
+            }
+            room
+        }
+    }
+
+    #[test]
+    fn memory_that_forked_processes_share_is_counted_once() {
+        let Some(mut w) = Watch::new(&["wait"]) else {
+            return;
+        };
+        let right = |s: &Shown| {
+            let one = |m: &Option<u64>| m.is_some_and(|m| m < SHARED as u64 >> 21);
+            s.is_near(SHARED) && !s.marked && s.each.len() == FORKS + 1 && s.each.iter().all(one)
+        };
+        // Read on a thread of its own, which may have to wait for its turn.
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut last = w.sample();
+        while !right(&last[0]) && Instant::now() < end {
+            last = w.sample();
+        }
+        last.extend((0..3).flat_map(|_| w.sample()));
+        if w.had_room() {
+            assert!(
+                last.iter().all(right),
+                "{SHARED} bytes are shown as {last:?}"
+            );
+        }
+    }
+
+    /// Between two readings all workers are replaced more than once.
+    #[test]
+    fn the_total_stays_what_it_is_while_workers_are_replaced() {
+        let Some(mut w) = Watch::new(&["replace"]) else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut all = Vec::new();
+        while Instant::now() < end {
+            all.extend(w.sample());
+        }
+        if w.had_room() {
+            let wrong: Vec<_> = all.iter().filter(|s| !s.is_near(SHARED)).collect();
+            assert!(wrong.is_empty(), "{SHARED} bytes are shown as {wrong:?}");
+        }
+    }
+
+    /// One that gets no larger, and one that gets much of it with few page faults.
+    #[test]
+    fn a_worker_that_changes_what_it_shares_is_right_after_the_next_reading() {
+        use std::io::Write;
+        let Some(mut w) = Watch::new(&["rewrite", "grow"]) else {
+            return;
+        };
+        let wants = [SHARED + PART, SHARED + 2 * PART];
+        let end = Instant::now() + Duration::from_secs(20);
+        let steady = |s: &[Shown], wants: [usize; 2]| {
+            let mut both = s.iter().zip(wants);
+            both.all(|(s, want)| s.is_near(want) && !s.marked)
+        };
+        let mut last = w.sample();
+        while !steady(&last, [SHARED; 2]) && Instant::now() < end {
+            last = w.sample();
+        }
+        for h in &mut w.0 {
+            h.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        }
+        // A reading that is far from the one before comes with a mark.
+        let mut marked = [false; 2];
+        while !steady(&last, wants) && Instant::now() < end {
+            last = w.sample();
+            for i in 0..2 {
+                marked[i] |= last[i].is_near(wants[i]) && last[i].marked;
+            }
+        }
+        if w.had_room() {
+            assert!(
+                steady(&last, wants),
+                "{wants:?} bytes are shown as {last:?}"
+            );
+            assert_eq!(marked, [true; 2]);
+        }
     }
 
     /// The kernel adds what a child did to its parent once that collects it.
@@ -1196,7 +1605,7 @@ mod tests {
             let s = c.sample().unwrap();
             let p = s.procs.into_iter().find(|p| p.key.pid == me).unwrap();
             assert_eq!(p.key.start_us, started(me).unwrap());
-            assert!(p.usage.unwrap().footprint > 0);
+            assert!(p.usage.unwrap().footprint > 0 && p.footing == Footing::Sure);
             p.usage.unwrap().cpu_ns
         };
         let before = (cpu(&mut c), unix::own_cpu_ns());

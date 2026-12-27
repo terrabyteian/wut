@@ -13,6 +13,8 @@ use crate::identity::Identity;
 #[cfg(any(target_os = "linux", test))]
 mod inherit;
 mod quiet;
+#[cfg(any(target_os = "linux", test))]
+mod sharing;
 mod unix;
 pub use unix::{own_cpu_ns, signal};
 
@@ -53,6 +55,8 @@ pub struct Words {
     /// The parts of used memory, in the order they are drawn.
     pub memory_parts: [&'static str; 3],
     pub process_memory: &'static str,
+    /// What `~` stands for.
+    pub estimated: &'static str,
     pub root_hint: &'static str,
 }
 
@@ -60,13 +64,15 @@ pub struct Words {
 pub const WORDS: Words = Words {
     memory_parts: ["apps", "wired", "packed"],
     process_memory: "physical footprint, as in Activity Monitor",
+    estimated: "estimated: CPU time that no visible process used",
     root_hint: "Disk use of some system processes needs sudo.",
 };
 #[cfg(not(target_os = "macos"))]
 pub const WORDS: Words = Words {
     memory_parts: ["apps", "kernel", "packed"],
-    process_memory: "resident minus shared, so that apps add up",
-    root_hint: "Disk and some GPU use of other users' processes needs sudo.",
+    process_memory: "without files; what forked processes share is divided",
+    estimated: "estimated: CPU time of no visible process; memory not known exactly",
+    root_hint: "Of other users' processes, disk use, shared memory and some GPU use need sudo.",
 };
 
 /// PIDs are reused, so a pid alone never identifies a process.
@@ -186,12 +192,26 @@ pub struct RawProc {
     /// How long a GPU has worked for it, in nanoseconds since we first saw it.
     /// Read for every sample, also if the rest is not `fresh`.
     pub gpu_ns: Option<u64>,
+    /// How good `usage.footprint` is.
+    pub footing: Footing,
+}
+
+#[allow(dead_code)] // macOS has the exact figure of whatever it tells about
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Footing {
+    Sure,
+    /// It is changing a lot, or part of it can also be in the figures of others.
+    Estimate,
+    /// Unknown, but will be known soon. Until then it is in the figures of others.
+    NotYet,
+    /// Unknown, as the system does not tell.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
     pub cpu_ns: u64,
-    /// Memory that would come back if the process quit; see `WORDS`.
+    /// Memory it is responsible for; see `WORDS`, and `RawProc::footing` before use.
     pub footprint: u64,
     /// Can be refused even when the rest is not.
     pub disk: Option<Flow>,

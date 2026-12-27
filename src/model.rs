@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
 use crate::heat::{self, Heat};
 use crate::identity::Identity;
-use crate::sys::{Flow, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks};
+use crate::sys::{Flow, Footing, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks};
 
 const WINDOW: Nanos = SEC;
 /// Unaccounted CPU time is a small difference between large sums, so it is
@@ -83,6 +83,7 @@ struct Tracked {
     disk: Series<Flow>,
     gpu: Series<u64>,
     memory: Option<u64>,
+    footing: Footing,
     /// Its counters could be read in the last sample it was in.
     known: bool,
     /// As in `RawProc`.
@@ -165,7 +166,7 @@ impl Tracked {
         PerFigure {
             cpu: !self.known,
             gpu: self.gpu.points.is_empty(),
-            memory: !self.known && !self.exited,
+            memory: (!self.known || self.footing == Footing::Refused) && !self.exited,
             disk: !self.known || self.disk.points.is_empty(),
         }
     }
@@ -192,6 +193,8 @@ pub struct Proc {
     /// 1.0 is a GPU that works for nobody else, and never rests.
     pub gpu: Option<f64>,
     pub memory: Option<u64>,
+    /// That figure can be off by a good deal: see `Footing::Estimate`.
+    pub memory_estimated: bool,
     /// Bytes per second, read plus written.
     pub disk: Option<f64>,
     /// `None` because the system refuses to tell, and not for want of a second reading
@@ -278,6 +281,8 @@ pub struct Group {
     pub cpu: Option<f64>,
     pub gpu: Option<f64>,
     pub memory: Option<u64>,
+    /// Some of the figures in that sum are estimates.
+    pub memory_estimated: bool,
     pub disk: Option<f64>,
     /// The sum of only some of its processes, as the system withholds the figure of
     /// others: the app uses at least this much. Never set where nothing is known.
@@ -306,6 +311,7 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
                 cpu: None,
                 gpu: None,
                 memory: None,
+                memory_estimated: false,
                 disk: None,
                 partial: PerFigure::default(),
             });
@@ -317,6 +323,7 @@ pub fn group(procs: &[Proc], shown: impl Fn(&Proc) -> bool) -> Vec<Group> {
         g.cpu = add(g.cpu, p.cpu);
         g.gpu = add(g.gpu, p.gpu);
         g.memory = add(g.memory, p.memory);
+        g.memory_estimated |= p.memory_estimated;
         g.disk = add(g.disk, p.disk);
         g.partial.cpu |= p.withheld.cpu;
         g.partial.gpu |= p.withheld.gpu;
@@ -513,6 +520,7 @@ impl Model {
                 disk: Series::new(),
                 gpu: Series::new(),
                 memory: None,
+                footing: Footing::Sure,
                 known: false,
                 ended: false,
                 born_after: self.previous,
@@ -526,6 +534,12 @@ impl Model {
             t.last_seen = now;
             t.known = p.usage.is_some();
             t.ended = p.ended;
+            // Others can change it, also while the process itself is idle.
+            t.footing = p.footing;
+            t.memory = match p.footing {
+                Footing::Sure | Footing::Estimate => p.usage.map(|u| u.footprint),
+                Footing::NotYet | Footing::Refused => None,
+            };
             if let Some(u) = p.usage.filter(|_| p.fresh) {
                 t.push_cpu(now, u.cpu_ns);
                 match (u.disk, p.service_disk) {
@@ -539,7 +553,6 @@ impl Model {
                     (None, Some(disk)) => t.disk.push(now, disk, WINDOW),
                     (None, None) => t.disk = Series::new(),
                 }
-                t.memory = Some(u.footprint);
             }
             if let Some(ns) = p.gpu_ns {
                 if let (None, Some(birth)) = (t.gpu.last(), t.born_after) {
@@ -578,7 +591,8 @@ impl Model {
                     cpu,
                     estimated: false,
                     gpu,
-                    memory: t.memory.filter(|_| t.known && !t.exited),
+                    memory: t.memory.filter(|_| !t.exited),
+                    memory_estimated: !t.exited && t.footing == Footing::Estimate,
                     disk,
                     withheld: t.withheld(),
                     exited: t.exited,
@@ -610,6 +624,7 @@ impl Model {
                 estimated: true,
                 gpu: None,
                 memory: None,
+                memory_estimated: false,
                 disk: None,
                 withheld: PerFigure::default(),
                 exited: false,
@@ -709,9 +724,13 @@ fn verdict(v: &View, pinned: Option<(String, Duration)>) -> Vec<Remark> {
         .filter(|g| g.memory.is_some())
         .max_by_key(|g| g.memory);
     let hog = hog.map_or(String::new(), |g| {
-        let least = if g.partial.memory { "≥" } else { "" };
+        let mark = match (g.memory_estimated, g.partial.memory) {
+            (true, _) => "~",
+            (_, true) => "≥",
+            _ => "",
+        };
         let memory = bytes(g.memory.unwrap_or(0));
-        format!(", {} holds {least}{memory}", g.name)
+        format!(", {} holds {mark}{memory}", g.name)
     });
     match v.memory.pressure {
         Pressure::Normal => say(Tone::Calm, "memory fine".into()),
@@ -767,6 +786,7 @@ mod tests {
             ended: false,
             service_disk: None,
             gpu_ns: None,
+            footing: Footing::Sure,
         }
     }
 
@@ -1059,6 +1079,36 @@ mod tests {
     }
 
     #[test]
+    fn a_figure_of_memory_is_as_good_as_the_system_says() {
+        let (mut m, t0) = (Model::new(true), Instant::now());
+        let mut step = |i: u32, footing: Option<Footing>| {
+            let mut procs = vec![raw(1, "app", Some(0))];
+            procs.extend(footing.map(|footing| RawProc {
+                footing,
+                // Also while the process is idle and its counters are not read.
+                fresh: [0, 4].contains(&i),
+                ..raw(2, "app", Some(i as u64 * 50))
+            }));
+            let mut v = m.sample(sample(t0 + TICK * i, 250, 0, procs), 0);
+            let g = v.groups.remove(0);
+            v.procs.sort_by_key(|p| p.key);
+            let mb = |m: Option<u64>| m.map(|m| m >> 20);
+            let marks = (g.memory_estimated, g.partial.memory);
+            (mb(v.procs[1].memory), mb(g.memory), marks)
+        };
+        let all = (Some(1), Some(2), (false, false));
+        assert_eq!(step(0, Some(Footing::Sure)), all);
+        let without = |marks| (None, Some(1), marks);
+        assert_eq!(step(1, Some(Footing::NotYet)), without((false, false)));
+        assert_eq!(step(2, Some(Footing::Refused)), without((false, true)));
+        assert_eq!(step(3, Some(Footing::Sure)), all);
+        let estimate = (Some(1), Some(2), (true, false));
+        assert_eq!(step(4, Some(Footing::Estimate)), estimate);
+        // One that is still listed for what it did has no memory to be unsure of.
+        assert_eq!(step(5, None), without((false, false)));
+    }
+
+    #[test]
     fn where_nothing_is_known_there_is_no_sum_to_be_partial() {
         let mut m = Model::new(true);
         let all = vec![raw(1, "app", None), raw(2, "app", None)];
@@ -1219,6 +1269,7 @@ mod tests {
             estimated: false,
             gpu: None,
             memory: Some(memory),
+            memory_estimated: false,
             disk: None,
             withheld: PerFigure::default(),
             exited: false,
@@ -1242,6 +1293,8 @@ mod tests {
         v.procs[2].memory = None;
         v.procs[2].withheld.memory = true;
         assert_eq!(read(&mut v)[0], "memory exhausted, Chrome holds ≥8.0 GB");
+        v.procs[1].memory_estimated = true;
+        assert_eq!(read(&mut v)[0], "memory exhausted, Chrome holds ~8.0 GB");
         v.memory.pressure = Pressure::Normal;
         v.cores = vec![0.95; 10];
         v.procs[0].cpu = Some(8.0);
