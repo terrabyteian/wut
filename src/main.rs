@@ -301,7 +301,7 @@ fn run(
                             targets,
                             force,
                         } => {
-                            let note = stop(&name, &targets, force);
+                            let note = stop(&name, &targets, force, sys::signal);
                             app.say(note);
                         }
                         Action::ForgetExtremes => app.view.heat = model.forget_extremes(),
@@ -318,11 +318,17 @@ fn run(
     Ok(())
 }
 
-fn stop(name: &str, targets: &[sys::ProcKey], force: bool) -> String {
+/// Says what came of it. `send` is `sys::signal`, except in tests.
+fn stop(
+    name: &str,
+    targets: &[sys::ProcKey],
+    force: bool,
+    mut send: impl FnMut(sys::ProcKey, libc::c_int) -> Result<(), String>,
+) -> String {
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
     let failures: Vec<String> = targets
         .iter()
-        .filter_map(|t| sys::signal(*t, signal).err())
+        .filter_map(|t| send(*t, signal).err())
         .collect();
     let verb = if force { "killed" } else { "asked to quit" };
     match (failures.first(), targets.len()) {
@@ -669,29 +675,72 @@ mod tests {
 
     #[test]
     fn stopping_says_what_came_of_it() {
-        let start = || {
-            let child = std::process::Command::new("/bin/sleep").arg("60").spawn();
-            let child = child.unwrap();
-            let pid = child.id() as i32;
-            let start_us = sys::started(pid).unwrap();
-            (child, sys::ProcKey { pid, start_us })
-        };
-        let gone = sys::ProcKey {
-            pid: std::process::id() as i32,
-            start_us: 1,
-        };
-        let ((mut a, one), (mut b, two)) = (start(), start());
-        assert_eq!(stop("x", &[one], false), "x: asked to quit");
-        assert_eq!(
-            stop("x", &[two, gone], true),
-            "x: 1 of 2 failed: already gone"
-        );
-        assert_eq!(stop("x", &[gone], true), "x: already gone");
-        a.wait().unwrap();
-        b.wait().unwrap();
-        let ((mut a, one), (mut b, two)) = (start(), start());
-        assert_eq!(stop("x", &[one, two], true), "x: 2 processes killed");
-        a.wait().unwrap();
-        b.wait().unwrap();
+        use sys::tests::Sleeper;
+        let ((mut a, one), (mut b, two)) = (Sleeper::start(), Sleeper::start());
+        let said = stop("x", &[one], false, sys::signal);
+        assert_eq!(said, "x: asked to quit");
+        a.ended_by();
+        // That one is gone. (A pid in use would do as well, but if ever the start were not
+        // compared, whoever has it would be killed.)
+        let said = stop("x", &[two, one], true, sys::signal);
+        assert_eq!(said, "x: 1 of 2 failed: already gone");
+        let said = stop("x", &[one], true, sys::signal);
+        assert_eq!(said, "x: already gone");
+        b.ended_by();
+        let ((mut a, one), (mut b, two)) = (Sleeper::start(), Sleeper::start());
+        let said = stop("x", &[one, two], true, sys::signal);
+        assert_eq!(said, "x: 2 processes killed");
+        a.ended_by();
+        b.ended_by();
+    }
+
+    #[test]
+    fn letting_go_of_a_key_is_no_answer() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new(app::tests::host(), 250);
+        let t = Instant::now();
+        app.update(View::of(vec![app::tests::proc(10, "x", 0.5, 1)]), t);
+        for c in ['j', 'x'] {
+            input(&mut app, Event::Key(KeyCode::Char(c).into()), t);
+        }
+        ui::tests::screen(&mut app, 80, 24);
+        app.drawn(t);
+        for c in ['x', 'y'] {
+            let (code, none) = (KeyCode::Char(c), KeyModifiers::NONE);
+            let up = KeyEvent::new_with_kind(code, none, KeyEventKind::Release);
+            let later = t + Duration::from_secs(3);
+            assert_eq!(input(&mut app, Event::Key(up), later), None);
+            assert!(app.confirm.is_some());
+        }
+    }
+
+    #[test]
+    fn everybody_gets_the_signal_that_was_asked_for() {
+        let all = [10, 11, 12].map(|pid| sys::ProcKey { pid, start_us: 7 });
+        for (force, signal, verb) in [
+            (false, libc::SIGTERM, "asked to quit"),
+            (true, libc::SIGKILL, "killed"),
+        ] {
+            let mut sent = Vec::new();
+            let said = stop("x", &all, force, |who, signal| {
+                sent.push((who, signal));
+                Ok(())
+            });
+            assert_eq!(sent, all.map(|who| (who, signal)));
+            assert_eq!(said, format!("x: 3 processes {verb}"));
+
+            // Also when it fails for some: the others still get it.
+            sent.clear();
+            let said = stop("x", &all, force, |who, signal| {
+                sent.push((who, signal));
+                match who.pid {
+                    10 => Err("one reason".into()),
+                    11 => Err("another".into()),
+                    _ => Ok(()),
+                }
+            });
+            assert_eq!(sent, all.map(|who| (who, signal)));
+            assert_eq!(said, "x: 2 of 3 failed: one reason");
+        }
     }
 }

@@ -53,46 +53,71 @@ pub fn signal(key: ProcKey, signal: c_int) -> Result<(), String> {
     }
     // SAFETY: takes plain integers.
     if unsafe { libc::kill(key.pid, signal) } != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(match e.raw_os_error() {
-            Some(libc::EPERM) => "not permitted, try sudo wut".into(),
-            Some(libc::ESRCH) => "already gone".into(),
-            _ => e.to_string(),
-        });
+        return Err(why_not(&std::io::Error::last_os_error()));
     }
     Ok(())
 }
 
+/// What an error of `kill` means.
+fn why_not(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::EPERM) => "not permitted, try sudo wut".into(),
+        Some(libc::ESRCH) => "already gone".into(),
+        _ => e.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Sleeper;
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn only_the_process_that_was_meant_is_signalled() {
-        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let pid = child.id() as i32;
-        let start_us = started(pid).unwrap();
-        // The pid now belongs to somebody who started later.
-        let before = ProcKey {
-            pid,
-            start_us: start_us - 1,
-        };
-        assert_eq!(signal(before, libc::SIGKILL), Err("already gone".into()));
-        assert!(child.try_wait().unwrap().is_none(), "it still runs");
-        assert_eq!(signal(ProcKey { pid, start_us }, libc::SIGTERM), Ok(()));
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-        assert!(signal(ProcKey { pid, start_us }, libc::SIGTERM).is_err());
+        let (mut child, key) = Sleeper::start();
+        // The pid now belongs to somebody who started at another time.
+        for start_us in [key.start_us - 1, key.start_us + 1] {
+            let other = ProcKey { start_us, ..key };
+            assert_eq!(signal(other, libc::SIGKILL), Err("already gone".into()));
+        }
+        assert!(child.runs());
+        drop(child);
+        assert_eq!(signal(key, libc::SIGTERM), Err("already gone".into()));
+    }
+
+    #[test]
+    fn the_signal_that_arrives_is_the_one_that_was_sent() {
+        for sent in [libc::SIGTERM, libc::SIGKILL] {
+            let (mut child, key) = Sleeper::start();
+            assert_eq!(signal(key, sent), Ok(()));
+            assert_eq!(child.ended_by(), Some(sent));
+        }
+    }
+
+    /// No system has a signal with this number, so the call fails for root as well, and
+    /// the process is this test's own. Others that `kill` fails for are not: hence the
+    /// second half.
+    #[test]
+    fn a_signal_that_could_not_be_sent_is_a_failure() {
+        let (mut child, key) = Sleeper::start();
+        let error = std::io::Error::from_raw_os_error;
+        assert_eq!(signal(key, 9999), Err(error(libc::EINVAL).to_string()));
+        assert!(child.runs());
+
+        assert_eq!(why_not(&error(libc::EPERM)), "not permitted, try sudo wut");
+        assert_eq!(why_not(&error(libc::ESRCH)), "already gone");
     }
 
     /// To `kill`, 0 and below mean whole groups of processes.
     #[test]
     fn the_system_is_never_signalled() {
         for pid in [1, 0, -1, i32::MIN] {
-            let start_us = started(pid.max(0)).unwrap_or(0);
-            let why = signal(ProcKey { pid, start_us }, 0).unwrap_err();
-            assert!(why.contains("refusing"), "{pid}: {why}");
+            // Whether or not it is the one that was on screen. 0 only asks whether it
+            // could be signalled, should this ever get through.
+            for start_us in [started(pid.max(0)).unwrap_or(0), 7] {
+                let why = signal(ProcKey { pid, start_us }, 0).unwrap_err();
+                assert!(why.contains("refusing"), "{pid}: {why}");
+            }
         }
     }
 

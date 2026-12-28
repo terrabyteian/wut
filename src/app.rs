@@ -936,16 +936,162 @@ pub mod tests {
         a.refresh();
         press(&mut a, KeyCode::Char('x'));
         assert_eq!(a.selected_proc().unwrap().key.pid, 11);
-        press(&mut a, KeyCode::Char('n'));
-        let t = Instant::now();
-        press_at(&mut a, KeyCode::Char('x'), t);
-        show(&mut a, (80, 24), t);
-        let y = press_at(&mut a, KeyCode::Char('y'), t + READ_FIRST);
+        assert_eq!(press(&mut a, KeyCode::Char('n')), Action::None);
+        assert!(a.confirm.is_none());
+        let t = ask(&mut a);
+        let y = press_at(&mut a, KeyCode::Char('y'), t);
         let Action::Signal { targets, force, .. } = y else {
             panic!()
         };
         assert_eq!((targets[0].pid, targets.len(), force), (11, 1, false));
         assert!(a.confirm.is_none());
+    }
+
+    /// Asks to stop the selection. Returns when that can be answered.
+    fn ask(a: &mut App) -> Instant {
+        let t = Instant::now();
+        press_at(a, KeyCode::Char('x'), t);
+        show(a, (80, 24), t);
+        t + READ_FIRST
+    }
+
+    /// Who is stopped if the question is answered with yes, by pid and start.
+    fn stopped(a: &mut App) -> Vec<(i32, u64)> {
+        let t = ask(a);
+        let Action::Signal { targets, .. } = press_at(a, KeyCode::Char('y'), t) else {
+            return Vec::new();
+        };
+        let mut who: Vec<_> = targets.iter().map(|k| (k.pid, k.start_us)).collect();
+        who.sort_unstable();
+        who
+    }
+
+    #[test]
+    fn the_row_of_a_process_stops_that_one_alone() {
+        let mut again = proc(11, "x", 0.2, 1);
+        again.key.start_us = 2; // the same pid at another time is somebody else
+        let procs = vec![
+            proc(10, "x", 0.5, 1),
+            proc(11, "x", 0.4, 1),
+            again,
+            proc(12, "y", 0.1, 1),
+        ];
+        // In its opened app, and in the list of all processes.
+        for (keys, rows) in [("jl", 1..4), ("a", 0..4)] {
+            let mut a = app(procs.clone());
+            for c in keys.chars() {
+                press(&mut a, KeyCode::Char(c));
+            }
+            for i in rows {
+                a.select(i);
+                let Some(RowKey::Proc(k)) = a.selected.clone() else {
+                    panic!("row {i} is not a process")
+                };
+                assert_eq!(stopped(&mut a), [(k.pid, k.start_us)]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_row_of_an_app_stops_those_it_stands_for_and_nobody_else() {
+        let mut exited = at(11, "me", "/a");
+        exited.exited = true;
+        let procs = vec![
+            at(1, "me", "/a"),
+            at(10, "me", "/a"),
+            exited,
+            at(12, "Root", "/a"),
+            at(13, "me", "/a"),
+            at(std::process::id() as i32, "me", "/a"),
+            proc(14, "other", 0.0, 0),
+        ];
+        let who = |filter: &str| {
+            let mut a = app(procs.clone());
+            a.filter = filter.into();
+            a.refresh();
+            a.selected = Some(RowKey::Group("app".into()));
+            stopped(&mut a)
+        };
+        assert_eq!(who(""), [(10, 1), (12, 1), (13, 1)]);
+        assert_eq!(who("me"), [(10, 1), (13, 1)]);
+        assert_eq!(who("Root"), [(12, 1)]);
+        // Capitals make no difference, here as in what is shown.
+        assert_eq!(who("ME"), [(10, 1), (13, 1)]);
+        assert_eq!(who("root"), [(12, 1)]);
+    }
+
+    #[test]
+    fn who_is_stopped_is_settled_by_the_question() {
+        let mut a = app(vec![proc(10, "x", 0.5, 1), proc(11, "x", 0.4, 1)]);
+        press(&mut a, KeyCode::Down);
+        let t = ask(&mut a);
+        // One exits, somebody else gets the pid of the other, and one more joins them.
+        let mut other = proc(11, "x", 0.4, 1);
+        other.key.start_us = 2;
+        a.update(View::of(vec![other, proc(12, "x", 0.9, 1)]), t);
+        let Action::Signal { name, targets, .. } = press_at(&mut a, KeyCode::Char('y'), t) else {
+            panic!()
+        };
+        // The one with the new pid is told apart by its start: see `sys::signal`.
+        let asked = [10, 11].map(|pid| ProcKey { pid, start_us: 1 });
+        assert_eq!((&*name, targets), ("x", asked.to_vec()));
+    }
+
+    #[test]
+    fn only_y_and_f_are_answers_and_any_other_key_does_nothing_but_cancel() {
+        use KeyCode::*;
+        let state = |a: &App| {
+            let modes = (a.pane, a.sort, a.flat, a.typing, a.paused, a.help);
+            (modes, a.selected.clone(), a.filter.clone(), a.rows.len())
+        };
+        let question = || {
+            let mut a = app(vec![proc(10, "x", 0.5, 1), proc(11, "x", 0.4, 1)]);
+            press(&mut a, Down);
+            let t = ask(&mut a);
+            assert!(a.confirm.is_some());
+            (a, t)
+        };
+        let others = [
+            Enter,
+            Esc,
+            Backspace,
+            Delete,
+            Insert,
+            Tab,
+            BackTab,
+            Up,
+            Down,
+            Left,
+            Right,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            F(1),
+            Char('ÿ'),
+        ];
+        let typed = (' '..='~')
+            .map(Char)
+            .filter(|k| ![Char('y'), Char('f')].contains(k));
+        for key in typed.chain(others) {
+            // Capitals come with shift.
+            for with in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                let (mut a, t) = question();
+                let before = state(&a);
+                assert_eq!(a.key(KeyEvent::new(key, with), t), Action::None, "{key:?}");
+                assert!(a.confirm.is_none(), "{key:?}");
+                assert!(state(&a) == before, "{key:?}");
+                assert_eq!(press_at(&mut a, Char('y'), t), Action::None, "{key:?}");
+            }
+        }
+        for (key, forced) in [('y', false), ('f', true)] {
+            let (mut a, t) = question();
+            let action = press_at(&mut a, Char(key), t);
+            assert!(matches!(action, Action::Signal { force, .. } if force == forced));
+            // Once.
+            assert!(a.confirm.is_none());
+            assert_eq!(press_at(&mut a, Char(key), t), Action::None);
+        }
     }
 
     #[test]
@@ -1328,11 +1474,27 @@ pub mod tests {
     }
 
     #[test]
-    fn the_kernel_cannot_be_targeted() {
-        let mut a = app(vec![proc(0, "kernel_task", 0.5, 1)]);
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Char('x'));
-        assert!(a.confirm.is_none());
-        assert!(a.notice(Instant::now()).is_some());
+    fn the_system_and_wut_itself_cannot_be_targeted() {
+        // -1 has what nobody is known to have used.
+        for pid in [0, 1, -1, std::process::id() as i32] {
+            for keys in ["j", "aj"] {
+                let mut a = app(vec![proc(pid, "it", 0.5, 1)]);
+                for c in keys.chars() {
+                    press(&mut a, KeyCode::Char(c));
+                }
+                assert!(a.selected.is_some());
+                press(&mut a, KeyCode::Char('x'));
+                assert!(a.confirm.is_none(), "{pid}");
+                let said = a.notice(Instant::now()).unwrap();
+                assert!(said.ends_with("cannot be stopped from here"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_is_stopped_before_somebody_is_selected() {
+        let mut a = app(vec![proc(10, "x", 0.5, 1)]);
+        assert_eq!(stopped(&mut a), []);
+        assert!(a.notice(Instant::now()).unwrap().contains("select"));
     }
 }

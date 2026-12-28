@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -74,6 +75,21 @@ fn readable(file: &File) -> bool {
     unsafe { libc::poll(&mut p, 1, 20) > 0 }
 }
 
+/// Without the files of other tests. A new terminal is open to every child for a moment, and
+/// whatever is started in that moment would keep it from closing.
+fn with_its_own_files(command: &mut Command) -> &mut Command {
+    // SAFETY: a call that is allowed between fork and exec, on plain integers. It fails
+    // where nothing is open.
+    unsafe {
+        command.pre_exec(|| {
+            for fd in 3..1024 {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Terminal {
     fn open(args: &[&str]) -> Self {
         let mut command = Command::new(WUT);
@@ -125,6 +141,7 @@ impl Terminal {
             (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
         };
         let before = settings(&theirs);
+        with_its_own_files(&mut command);
         let end = || Stdio::from(theirs.try_clone().unwrap());
         command.stdin(end()).stdout(end());
         command.stderr(match owner {
@@ -316,6 +333,74 @@ impl Drop for Terminal {
 /// Gone with the test, however that ends.
 struct Bystander(Child);
 
+impl Bystander {
+    fn runs(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// The signal that it ends by, and soon.
+    #[track_caller]
+    fn ended_by(&mut self) -> Option<i32> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.runs() {
+            assert!(Instant::now() < end, "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.0.wait().unwrap().signal()
+    }
+}
+
+/// A program with a name that nobody else's has, so that its row in wut has only processes
+/// of the test: whatever wut gets wrong about a row, nobody else is stopped.
+struct Program {
+    name: String,
+    path: PathBuf,
+}
+
+impl Program {
+    /// `tag` tells the tests apart. Of one length, so that no name is a part of another, and
+    /// no longer than Linux keeps them.
+    fn new(tag: &str) -> Self {
+        let me = std::env::current_exe().unwrap();
+        let name = format!("{tag}-{:07}", std::process::id());
+        let path = me.with_file_name(&name);
+        // By another process: Linux starts no program that is open for writing, which a
+        // child of another test could have inherited.
+        assert!(Command::new("cp")
+            .args([&me, &path])
+            .status()
+            .unwrap()
+            .success());
+        Program { name, path }
+    }
+
+    /// What finds those that were started with this word, and nobody else.
+    fn filter(&self, word: &str) -> String {
+        format!("{}.{word}", self.name)
+    }
+
+    fn start(&self, word: &str) -> Bystander {
+        let mut command = Command::new(&self.path);
+        command.args(["waits", &self.filter(word), "--exact", "--ignored"]);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        Bystander(with_its_own_files(&mut command).spawn().unwrap())
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What a `Program` does.
+#[test]
+#[ignore = "only waits"]
+fn waits() {
+    std::thread::sleep(Duration::from_secs(120));
+}
+
 impl Drop for Bystander {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -325,7 +410,8 @@ impl Drop for Bystander {
 
 fn run(args: &[&str]) -> Output {
     let mut command = Command::new(WUT);
-    command.args(args).stdin(Stdio::null()).output().unwrap()
+    let command = with_its_own_files(command.args(args));
+    command.stdin(Stdio::null()).output().unwrap()
 }
 
 #[test]
@@ -340,28 +426,65 @@ fn keys_switch_panes_and_quit() {
     t.gives_the_terminal_back();
 }
 
+/// wut with a filter that leaves only what was started with "go", and a question about it.
+#[track_caller]
+fn ask_to_stop(program: &Program, keys: &str, question: &str) -> Terminal {
+    let filter = program.filter("go");
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_for("GB"); // the first sample, and the processes are in it
+    t.press(&format!("/{filter}\r"));
+    t.wait_to_see(&format!("“{filter}”")); // from here on, there is nobody else to stop
+    t.press(keys);
+    t.wait_to_see(question);
+    std::thread::sleep(Duration::from_secs(1)); // to read it
+    t
+}
+
 #[test]
 fn a_question_is_seen_before_it_is_answered() {
-    // A process of our own, with an argument that nobody else's has.
-    let name = format!("4000.{}", std::process::id());
-    let mut command = Command::new("/bin/sleep");
-    let mut other = Bystander(command.arg(&name).stdout(Stdio::null()).spawn().unwrap());
-    let mut t = Terminal::open(&["-i", "100"]);
-    t.wait_for("GB"); // the first sample, and the process is in it
-    t.press(&format!("/{name}\r"));
-    t.wait_to_see(&format!("“{name}”")); // from here on, there is nobody else to stop
-
+    let program = Program::new("ask");
+    let (mut one, mut other) = (program.start("go"), program.start("stay"));
     // As text arrives that was typed ahead, or pasted into a terminal that does not say so.
-    t.press("jxy");
-    t.wait_to_see(&format!("(pid {})", other.0.id()));
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(other.0.try_wait().unwrap(), None, "stopped without asking");
+    let mut t = ask_to_stop(&program, "jxy", &format!("(pid {})", one.0.id()));
+    assert!(one.runs(), "stopped without asking");
 
     // The question is still there, and now it takes an answer.
     t.press("y");
     t.wait_to_see("asked");
-    let status = other.0.wait().unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert_eq!(one.ended_by(), Some(libc::SIGTERM));
+    t.press("q");
+    t.gives_the_terminal_back();
+    assert!(other.runs(), "stopped, and nobody was asked about it");
+}
+
+#[test]
+fn all_that_were_asked_about_can_be_forced_to_end() {
+    let program = Program::new("force");
+    let mut two = [program.start("go"), program.start("go")];
+    let mut other = program.start("stay");
+    let question = format!("all 2 processes of {}", program.name);
+    let mut t = ask_to_stop(&program, "jx", &question);
+    t.press("f");
+    t.wait_to_see("killed");
+    for one in &mut two {
+        assert_eq!(one.ended_by(), Some(libc::SIGKILL));
+    }
+    t.press("q");
+    t.gives_the_terminal_back();
+    assert!(other.runs(), "stopped, and nobody was asked about it");
+}
+
+#[test]
+fn it_says_who_could_not_be_stopped() {
+    let program = Program::new("fail");
+    let (mut one, mut two) = (program.start("go"), program.start("go"));
+    let question = format!("all 2 processes of {}", program.name);
+    let mut t = ask_to_stop(&program, "jx", &question);
+    one.0.kill().unwrap();
+    one.0.wait().unwrap(); // it was in the question, and is gone at the answer
+    t.press("y");
+    t.wait_to_see("failed:");
+    assert_eq!(two.ended_by(), Some(libc::SIGTERM));
     t.press("q");
     t.gives_the_terminal_back();
 }
