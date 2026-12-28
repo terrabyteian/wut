@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fast::{Map, Set};
 use crate::heat::{Heat, Part};
-use crate::model::{group, Group, Proc, View};
+use crate::model::{group, Group, PerFigure, Proc, View};
 
 use crate::sys::{Host, ProcKey};
 
@@ -134,6 +134,8 @@ pub struct Row {
     pub gpu: Option<f64>,
     pub memory: Option<u64>,
     pub disk: Option<f64>,
+    /// As in `Group`.
+    pub partial: PerFigure,
     /// Only when the row is a single process.
     pub pid: Option<i32>,
     pub user: Arc<str>,
@@ -666,6 +668,7 @@ fn proc_row(p: &Proc, child: bool) -> Row {
         gpu: p.gpu,
         memory: p.memory,
         disk: p.disk,
+        partial: PerFigure::default(),
         pid: (!p.estimated).then_some(p.key.pid),
         user: p.identity.user.clone(),
         detail: detail(p),
@@ -712,6 +715,7 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
         gpu: g.gpu,
         memory: g.memory,
         disk: g.disk,
+        partial: g.partial,
         pid: single.filter(|p| !p.estimated).map(|p| p.key.pid),
         user: busiest.map_or_else(Arc::default, |p| p.identity.user.clone()),
         detail,
@@ -760,6 +764,7 @@ pub mod tests {
             gpu: Some(0.0),
             memory: Some(memory_mb << 20),
             disk: Some(0.0),
+            withheld: PerFigure::default(),
             exited: false,
         }
     }

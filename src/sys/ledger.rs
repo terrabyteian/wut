@@ -9,6 +9,7 @@
 //! up at run time. Entries move between versions of macOS and are found by name.
 
 use std::ffi::{c_int, c_void};
+use std::io;
 
 type LedgerFn = unsafe extern "C" fn(c_int, *mut c_void, *mut c_void, *mut c_void) -> c_int;
 
@@ -88,8 +89,8 @@ impl Ledgers {
         })
     }
 
-    /// CPU time in Mach units, and physical footprint in bytes.
-    pub fn of(&self, pid: i32) -> Option<(u64, u64)> {
+    /// The first entries of a process, and how many there are.
+    fn entries(&self, pid: i32) -> io::Result<([Entry; READ], usize)> {
         let mut entries = [Entry::default(); READ];
         let mut count = READ as c_int;
         // SAFETY: the pid is passed by value in place of the first pointer, and
@@ -102,7 +103,23 @@ impl Ledgers {
                 (&raw mut count).cast(),
             )
         };
-        if rc != 0 || count as usize <= self.memory.max(self.cpu) {
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((entries, count as usize))
+    }
+
+    /// Whether the kernel says that there is no such process. It says so of a zombie
+    /// too, which is still listed, and of one that is about to be a zombie.
+    pub fn has_no(&self, pid: i32) -> bool {
+        let error = self.entries(pid).err().and_then(|e| e.raw_os_error());
+        error == Some(libc::ESRCH)
+    }
+
+    /// CPU time in Mach units, and physical footprint in bytes.
+    pub fn of(&self, pid: i32) -> Option<(u64, u64)> {
+        let (entries, count) = self.entries(pid).ok()?;
+        if count <= self.memory.max(self.cpu) {
             return None;
         }
         let cpu = entries[self.cpu].credit;
@@ -126,6 +143,21 @@ mod tests {
             assert!(cpu > 0 && memory > 0, "{pid}: {cpu}, {memory}");
         }
         assert!(ledgers.of(i32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_zombie_has_no_account_though_it_is_still_listed() {
+        let ledgers = Ledgers::open().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ledgers.has_no(pid) {
+            assert!(std::time::Instant::now() < end, "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(super::super::started(pid).is_some(), "still listed");
+        child.wait().unwrap();
+        assert!(!ledgers.has_no(1) && !ledgers.has_no(std::process::id() as i32));
     }
 
     /// `874M`, `1399M+`, `4336K-` → bytes, and the size of one unit.

@@ -931,6 +931,15 @@ fn draw_table(f: &mut Buffer, app: &mut App, area: Rect) {
     }
 }
 
+/// Marks the sum of an app that has processes the system says nothing about.
+fn at_least(partial: bool, sum: String) -> String {
+    if partial {
+        format!("≥{sum}")
+    } else {
+        sum
+    }
+}
+
 fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
     let idle = row.cpu.unwrap_or(0.0) < IDLE;
     let mut name = match (row.child, row.count) {
@@ -974,6 +983,7 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         Some(c) if row.estimated => format!("~{}", percent(c)),
         Some(c) => percent(c),
     };
+    let cpu_text = at_least(row.partial.cpu, cpu_text);
     let bar_text = if idle {
         String::new()
     } else {
@@ -986,13 +996,16 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         Some(g) if g < 0.0005 => "0".into(),
         Some(g) => percent(g),
     };
-    let memory = row.memory.map_or("–".into(), bytes);
+    let gpu = at_least(row.partial.gpu, gpu);
+    let memory = at_least(row.partial.memory, row.memory.map_or("–".into(), bytes));
     let disk = match row.disk {
         None => "–".into(),
         Some(d) if d < 1000.0 => "0".into(),
         Some(d) => format!("{}/s", decimal(d)),
     };
+    let disk = at_least(row.partial.disk, disk);
 
+    // A mark goes in the gap before its column, so that it costs no room.
     let mut spans = name;
     spans.push(Span::styled(format!("{cpu_text:>8}"), cpu_style));
     if c.bar > 0 {
@@ -1001,19 +1014,19 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
     }
     if c.gpu {
         spans.push(Span::styled(
-            format!("  {gpu:>6}"),
+            format!("{gpu:>8}"),
             quiet(row.gpu.is_some(), row.gpu.unwrap_or(0.0) < IDLE),
         ));
     }
     if c.memory {
         spans.push(Span::styled(
-            format!("  {memory:>8}"),
+            format!("{memory:>10}"),
             quiet(row.memory.is_some(), row.memory.unwrap_or(0) < 100 << 20),
         ));
     }
     if c.disk {
         spans.push(Span::styled(
-            format!("  {disk:>8}"),
+            format!("{disk:>10}"),
             quiet(row.disk.is_some(), row.disk.unwrap_or(0.0) < 1000.0),
         ));
     }
@@ -1036,8 +1049,8 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Apps by one resource, largest first, as `(name, amount)`.
-fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
+/// Apps by one resource, largest first, with how much of it they use.
+fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&Group, f64)> {
     let amount = |g: &Group| match by {
         Sort::Disk => g.disk.filter(|d| *d >= 1000.0),
         Sort::Cpu => g.cpu.filter(|c| *c >= IDLE),
@@ -1046,9 +1059,12 @@ fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
     };
     let mut all: Vec<_> = groups
         .iter()
-        .filter_map(|g| Some((&*g.name, amount(g)?)))
+        .filter_map(|g| Some((g, amount(g)?)))
         .collect();
-    let order = |a: &(&str, f64), b: &(&str, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0));
+    let order = |a: &(&Group, f64), b: &(&Group, f64)| {
+        let by_name = || a.0.name.cmp(&b.0.name);
+        b.1.total_cmp(&a.1).then_with(by_name)
+    };
     if room < all.len() {
         all.select_nth_unstable_by(room, order);
         all.truncate(room);
@@ -1057,12 +1073,14 @@ fn ranking(groups: &[Group], by: Sort, room: usize) -> Vec<(&str, f64)> {
     all
 }
 
-fn amount_text(by: Sort, amount: f64) -> String {
-    match by {
-        Sort::Disk => format!("{}/s", decimal(amount)),
-        Sort::Cpu | Sort::Gpu => percent(amount),
-        Sort::Memory => bytes(amount as u64),
-    }
+fn amount_text(by: Sort, g: &Group, amount: f64) -> String {
+    let (partial, text) = match by {
+        Sort::Disk => (g.partial.disk, format!("{}/s", decimal(amount))),
+        Sort::Cpu => (g.partial.cpu, percent(amount)),
+        Sort::Gpu => (g.partial.gpu, percent(amount)),
+        Sort::Memory => (g.partial.memory, bytes(amount as u64)),
+    };
+    at_least(partial, text)
 }
 
 fn ranking_title(by: Sort) -> &'static str {
@@ -1098,10 +1116,10 @@ fn draw_ranking(f: &mut Buffer, groups: &[Group], area: Rect, by: Sort) {
         };
         put(&Line::styled("nobody right now", dim()), at, f);
     }
-    for (i, (name, amount)) in rows.into_iter().enumerate() {
-        let text = amount_text(by, amount);
+    for (i, (g, amount)) in rows.into_iter().enumerate() {
+        let text = amount_text(by, g, amount);
         let line = Line::from(vec![
-            Span::raw(fit(name, name_width)),
+            Span::raw(fit(&g.name, name_width)),
             Span::raw(" "),
             Span::from(fit(&bar(amount / largest, bar_width), bar_width)).fg(color),
             Span::raw(format!("{text:>10}")),
@@ -1126,9 +1144,9 @@ fn summary(groups: &[Group], width: usize, by: Sort) -> Line<'static> {
     if rows.is_empty() {
         spans.push(Span::styled("nobody right now", dim()));
     }
-    for (i, (name, amount)) in rows.into_iter().enumerate() {
-        let text = amount_text(by, amount);
-        let name = format!("{}{name} ", if i > 0 { "   " } else { "" });
+    for (i, (g, amount)) in rows.into_iter().enumerate() {
+        let text = amount_text(by, g, amount);
+        let name = format!("{}{} ", if i > 0 { "   " } else { "" }, g.name);
         if total(&spans) + columns(&name) + columns(&text) > width {
             break;
         }
@@ -1404,6 +1422,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("Averages", "CPU, GPU and disk are over the last second"),
             ("Memory", WORDS.process_memory),
             ("~", "estimated: CPU time that no visible process used"),
+            ("≥", "at least: part of the app is unknown"),
             ("–", "unknown: the system will not say without sudo"),
             ("", ""),
             ("↑ ↓  j k", "select, and hold rows still"),
@@ -1440,7 +1459,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
 pub mod tests {
     use super::*;
     use crate::app::tests::{host, proc};
-    use crate::model::{Remark, View};
+    use crate::model::{PerFigure, Remark, View};
     use crate::sys::{Gpu, Memory};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use unicode_width::UnicodeWidthStr;
@@ -1468,6 +1487,7 @@ pub mod tests {
         }
         procs[3].cpu = None;
         procs[3].memory = None;
+        (procs[3].withheld.cpu, procs[3].withheld.memory) = (true, true);
         a.update(
             View {
                 cores: (0..18).map(|i| f64::from(i) / 18.0).collect(),
@@ -1629,6 +1649,38 @@ pub mod tests {
                 assert_eq!(ends("Memory").is_some(), c.memory);
                 assert_eq!(ends("Disk").is_some(), c.disk);
             }
+        }
+    }
+
+    /// The largest there are, each with a mark in front.
+    #[test]
+    fn a_mark_moves_no_column_and_touches_no_other() {
+        let mut v = partly_hidden();
+        let p = &mut v.procs[0];
+        (p.cpu, p.gpu) = (Some(12.345), Some(1.0));
+        (p.memory, p.disk) = (Some(99 << 30), Some(999e6));
+        let marked = View::of(v.procs.clone());
+        v.procs[1].withheld = PerFigure::default();
+        let plain = View::of(v.procs);
+        let sorts = [Sort::Cpu, Sort::Gpu, Sort::Memory, Sort::Disk];
+        for (w, sort) in (40..200).flat_map(|w| sorts.map(|s| (w, s))) {
+            let row = |v: &View| {
+                let mut a = App::new(host(), 250);
+                a.sort = sort;
+                a.update(v.clone(), Instant::now());
+                let area = Rect::new(0, 0, w, 12);
+                let mut b = Buffer::empty(area);
+                draw_table(&mut b, &mut a, area);
+                let line = (1..12).map(|y| -> String {
+                    (0..w).map(|x| b[(x, y)].symbol().to_string()).collect()
+                });
+                line.into_iter().find(|l| l.contains("mixed")).unwrap()
+            };
+            let (marked, plain) = (row(&marked), row(&plain));
+            assert!(marked.matches('≥').count() >= 2, "{w}: {marked}");
+            assert!(!plain.contains('≥'));
+            assert_eq!(marked.replace('≥', " "), plain);
+            assert_eq!(marked.matches(" ≥").count(), marked.matches('≥').count());
         }
     }
 
@@ -1853,6 +1905,48 @@ pub mod tests {
         for (label, dashes) in [("Disk ", 3), ("Network", 2)] {
             let row = s.iter().find(|l| l.contains(label)).unwrap();
             assert_eq!(row.matches('–').count(), dashes, "{row}");
+        }
+    }
+
+    /// An app of which the system shows us one process of two, and one that it shows all of.
+    fn partly_hidden() -> View {
+        let mut procs = vec![
+            proc(1, "mixed", 0.5, 200),
+            proc(2, "mixed", 0.0, 0),
+            proc(3, "seen", 0.4, 100),
+            proc(4, "seen", 0.1, 100),
+        ];
+        (procs[0].gpu, procs[0].disk) = (Some(0.2), Some(5e6));
+        let p = &mut procs[1];
+        (p.cpu, p.gpu, p.memory, p.disk) = (None, None, None, None);
+        p.withheld = PerFigure {
+            cpu: true,
+            gpu: true,
+            memory: true,
+            disk: true,
+        };
+        View::of(procs)
+    }
+
+    /// As when some of its processes are ours to see and others are not.
+    #[test]
+    fn a_sum_that_leaves_somebody_out_is_marked_as_a_lower_bound() {
+        let mut a = App::new(host(), 250);
+        a.update(partly_hidden(), Instant::now());
+        let s = screen(&mut a, 100, 24);
+        let row = s.iter().find(|l| l.contains("mixed ×2")).unwrap();
+        for want in [" ≥50.0% ", " ≥20.0% ", " ≥200 MB ", " ≥5.0 MB/s "] {
+            assert!(row.contains(want), "no {want:?} in {row}");
+        }
+        let row = s.iter().find(|l| l.contains("seen")).unwrap();
+        assert!(!row.contains('≥'), "{row}");
+        // The rankings say so too, as a line and as a list.
+        for (w, h) in [(100, 24), (42, 45), (130, 30)] {
+            let s = screen(&mut a, w, h).join("\n");
+            let below = &s[s.find("Most memory").unwrap()..];
+            for want in ["≥200 MB", "≥5.0 MB/s"] {
+                assert!(below.contains(want), "no {want:?} at {w}×{h} in\n{s}");
+            }
         }
     }
 

@@ -173,6 +173,10 @@ pub struct RawProc {
     /// `usage` was read for this sample. If not, it repeats an earlier one,
     /// because the process has been idle.
     pub fresh: bool,
+    /// It has ended, and is only listed until its parent takes note. What is not known
+    /// about it is not kept from us: it has nothing any more. Can be left at `false`
+    /// if `usage` is complete.
+    pub ended: bool,
     /// Where `usage` leaves out the disk: what its whole service has read and
     /// written, if it is the only process of that. Others may have been before
     /// it, so not all of this is its own. Only looked up if `fresh`.

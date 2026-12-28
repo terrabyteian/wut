@@ -314,19 +314,25 @@ fn report(v: &View, out: &mut impl Write) -> std::io::Result<()> {
     }
     writeln!(
         out,
-        "\n{:>8} {:>7} {:>8} {:>10} {:>5}  APP",
+        "\n{:>9} {:>8} {:>9} {:>11} {:>5}  APP",
         "CPU", "GPU", "MEMORY", "DISK", "PROCS"
     )?;
     let mut groups: Vec<_> = v.groups.iter().collect();
     groups.sort_by(|a, b| b.cpu.unwrap_or(0.0).total_cmp(&a.cpu.unwrap_or(0.0)));
+    // Plain text, like the "-" for what is unknown.
+    let sum = |known: Option<String>, partial: bool| {
+        let least = if partial { ">=" } else { "" };
+        known.map_or("-".into(), |k| format!("{least}{k}"))
+    };
     for g in groups {
-        let cpu = g.cpu.map_or("-".into(), percent);
-        let gpu = g.gpu.map_or("-".into(), percent);
-        let memory = g.memory.map_or("-".into(), bytes);
-        let disk = g.disk.map_or("-".into(), |d| format!("{}/s", decimal(d)));
+        let cpu = sum(g.cpu.map(percent), g.partial.cpu);
+        let gpu = sum(g.gpu.map(percent), g.partial.gpu);
+        let memory = sum(g.memory.map(bytes), g.partial.memory);
+        let disk = g.disk.map(|d| format!("{}/s", decimal(d)));
+        let disk = sum(disk, g.partial.disk);
         writeln!(
             out,
-            "{cpu:>8} {gpu:>7} {memory:>8} {disk:>10} {:>5}  {}",
+            "{cpu:>9} {gpu:>8} {memory:>9} {disk:>11} {:>5}  {}",
             g.alive, g.name
         )?;
     }
@@ -375,6 +381,29 @@ mod tests {
             ["150.0%", "25.0%", "100", "MB", "0", "B/s", "1", "busy"]
         );
         assert_eq!(rows[0], ["-", "-", "-", "-", "1", "secret"]);
+    }
+
+    #[test]
+    fn the_report_marks_a_sum_that_leaves_somebody_out() {
+        let mut known = app::tests::proc(7, "svc", 0.5, 100);
+        (known.gpu, known.disk) = (Some(0.25), Some(2e6));
+        let mut other = app::tests::proc(8, "svc", 0.0, 0);
+        (other.cpu, other.gpu) = (None, None);
+        (other.memory, other.disk) = (None, None);
+        other.withheld = model::PerFigure {
+            cpu: true,
+            gpu: true,
+            memory: true,
+            disk: true,
+        };
+        let row = |known: &Proc| {
+            let t = text(&View::of(vec![known.clone(), other.clone()]));
+            let words = t.lines().last().unwrap().split_whitespace();
+            words.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(row(&known), ">=50.0% >=25.0% >=100 MB >=2.0 MB/s 2 svc");
+        known.gpu = None;
+        assert_eq!(row(&known), ">=50.0% - >=100 MB >=2.0 MB/s 2 svc");
     }
 
     #[test]

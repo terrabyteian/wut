@@ -322,6 +322,7 @@ impl Collector {
                 identity: known.identity.clone(),
                 usage,
                 fresh,
+                ended: usage.is_none() && self.ended(key.pid),
                 service_disk: None,
                 gpu_ns: self.tells_gpu_use.then_some(known.gpu_ns),
             });
@@ -342,6 +343,11 @@ impl Collector {
             footprint,
             disk: None,
         })
+    }
+
+    /// Whether this is a zombie: still listed, but without an account.
+    fn ended(&self, pid: i32) -> bool {
+        self.ledgers.as_ref().is_some_and(|l| l.has_no(pid))
     }
 
     /// Also says which executable is running.
@@ -1166,6 +1172,33 @@ mod tests {
             "{unknown} of {}",
             s.procs.len()
         );
+    }
+
+    #[test]
+    fn a_zombie_has_ended_and_one_that_is_kept_from_us_has_not() {
+        // What a process of somebody else's is to us, once nothing is known about it.
+        let ended = |c: &mut Collector, pid: i32| {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(known) = c.known.get_mut(&pid) {
+                    known.refused = true;
+                }
+                let s = c.sample().unwrap();
+                let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+                if p.usage.is_none() {
+                    return p.ended;
+                }
+                assert!(!p.ended && Instant::now() < end, "still known");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut c = Collector::new().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        assert!(ended(&mut c, child.id() as i32));
+        child.wait().unwrap();
+        // A macOS without ledgers would keep others from us entirely.
+        c.ledgers = None;
+        assert!(!ended(&mut c, std::process::id() as i32));
     }
 
     /// Guards the timebase conversion and the struct offsets on real hardware.
