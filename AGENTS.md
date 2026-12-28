@@ -65,8 +65,9 @@ install, the user calls `/release` (`.claude/skills/release/`).
 
 `scripts/release.sh X.Y.Z` is the whole process; `scripts/README.md` has the
 mechanics and the recovery steps. Never release by hand, and never edit the
-Homebrew formula by hand. Prefer the workflow, which runs the same script on a
-GitHub macOS runner: `gh workflow run release.yml -f version=X.Y.Z`. Release
+Homebrew formula by hand. Prefer the workflow, which runs the same script on
+GitHub runners: `gh workflow run release.yml -f version=X.Y.Z`. Its build job has
+no credentials and its publish job builds nothing; keep it that way. Release
 notes are generated from commit messages, so write those for a changelog reader.
 
 Archive names are load-bearing: `install.sh` builds its download URL from
