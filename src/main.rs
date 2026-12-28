@@ -14,6 +14,7 @@ mod ui;
 use std::io::{stdout, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -26,7 +27,8 @@ use screen::Screen;
 use sys::{Collector, Sample, Sensors, Thermometer};
 
 enum Msg {
-    Sample(Box<Sample>, u64),
+    /// While the last field lives, there is no next one: see `Samples`.
+    Sample(Box<Sample>, u64, Arc<Unread>),
     Sensors(Sensors),
     /// And when it was read, which can be long before anybody gets to it.
     Input(Event, Instant),
@@ -37,6 +39,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+    screen::end_soon();
 }
 
 fn main() -> Result<()> {
@@ -63,18 +66,22 @@ fn main() -> Result<()> {
         // Rates take two samples, and there are three seconds.
         cli.interval = cli.interval.min(1000);
     }
+    if !cli.once {
+        screen::take_alarms(false); // nor will the threads that are started from here on
+    }
     let (tx, rx) = mpsc::channel();
-    let collector = Collector::new()?;
+    let mut collector = Collector::new()?;
     let host = collector.host();
     let model = Model::new(host.sees_everything);
-    let pace = collect(collector, cli.interval, tx.clone());
+    let measure = move || Ok((collector.sample()?, sys::own_cpu_ns()));
+    let wake = collect(measure, cli.interval, tx.clone());
     let seen = feel(tx.clone(), cli.temperatures || cli.once);
 
     if cli.once {
         return once(&rx, model);
     }
     for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-        // SAFETY: the handler only stores to an atomic.
+        // SAFETY: the handler stores to an atomic, and `end_soon` is made for handlers.
         unsafe {
             libc::signal(
                 s,
@@ -84,18 +91,23 @@ fn main() -> Result<()> {
     }
     std::thread::spawn(move || {
         while let Ok(e) = crossterm::event::read() {
+            let quits = matches!(&e, Event::Key(k) if app::always_quits(k));
             if tx.send(Msg::Input(e, Instant::now())).is_err() {
                 return;
+            }
+            if quits {
+                screen::end_soon();
             }
         }
         STOP.store(true, Ordering::Relaxed); // no keys to be had; a closed terminal does not end up here
     });
+    screen::take_alarms(true);
     let mut screen = Screen::open()?;
     let mut app = App::new(host, cli.interval);
     if cli.temperatures {
         app.pane = Pane::Heat;
     }
-    let result = run(&mut screen, app, model, &rx, &pace, &seen);
+    let result = run(&mut screen, app, model, &rx, &wake, &seen);
     drop(screen); // gives the terminal back
     match result {
         // Closing the window is a way to quit.
@@ -104,37 +116,103 @@ fn main() -> Result<()> {
     }
 }
 
-/// Samples on its own thread, so a slow terminal never delays a measurement.
+/// What keeps the collector from sleeping until the next sample is due.
+enum Wake {
+    /// A new interval, in milliseconds.
+    Pace(u64),
+    /// The sample that was in the way is gone.
+    Taken,
+}
+
+/// Goes with a sample, and is dropped when that is taken.
+struct Unread {
+    /// Whether the next one has been due since.
+    late: AtomicBool,
+    wake: Sender<Wake>,
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        if *self.late.get_mut() {
+            let _ = self.wake.send(Wake::Taken);
+        }
+    }
+}
+
+/// Hands over samples, one at a time.
+struct Samples {
+    tx: Sender<Msg>,
+    wake: Sender<Wake>,
+    /// Of the last one, as long as nobody has taken it.
+    last: Weak<Unread>,
+}
+
+impl Samples {
+    /// Sends what `measure` finds, and says whether to go on. Nothing is measured while
+    /// the last sample still waits, as it does when the terminal takes no more: they would
+    /// pile up. So the oldest is the one that stays, and once it is taken, `Wake::Taken`
+    /// asks for a fresh one. No use is lost: counters are cumulative, and rates go by the
+    /// time between two samples.
+    fn next(&mut self, measure: impl FnOnce() -> Result<(Sample, u64)>) -> bool {
+        // If it is taken right now, this is what drops it, and wakes us all the same.
+        if let Some(unread) = self.last.upgrade() {
+            unread.late.store(true, Ordering::Relaxed);
+            return true;
+        }
+        let unread = Arc::new(Unread {
+            late: AtomicBool::new(false),
+            wake: self.wake.clone(),
+        });
+        self.last = Arc::downgrade(&unread);
+        let msg = match measure() {
+            Ok((s, own)) => Msg::Sample(Box::new(s), own, unread),
+            Err(e) => {
+                let _ = self.tx.send(Msg::Failed(format!("{e:#}")));
+                return false; // wut ends with this
+            }
+        };
+        self.tx.send(msg).is_ok()
+    }
+}
+
+/// Samples on its own thread, so that drawing does not delay a measurement. Only when a
+/// frame takes longer than the interval, there is one measurement to a frame.
 /// Send a new interval through the returned channel to change pace.
-fn collect(mut collector: Collector, mut interval: u64, tx: Sender<Msg>) -> Sender<u64> {
-    let (pace, paces) = mpsc::channel();
+fn collect(
+    mut measure: impl FnMut() -> Result<(Sample, u64)> + Send + 'static,
+    mut interval: u64,
+    tx: Sender<Msg>,
+) -> Sender<Wake> {
+    let (wake, woken) = mpsc::channel();
+    let mut samples = Samples {
+        tx,
+        wake: wake.clone(),
+        last: Weak::new(),
+    };
     std::thread::spawn(move || {
         let mut next = Instant::now();
         // There are no rates before the second sample, so that one comes soon.
         let mut wait = interval.min(250);
         loop {
-            let msg = match collector.sample() {
-                Ok(s) => Msg::Sample(Box::new(s), sys::own_cpu_ns()),
-                Err(e) => Msg::Failed(format!("{e:#}")),
-            };
-            if tx.send(msg).is_err() {
+            if !samples.next(&mut measure) {
                 return;
             }
             next += Duration::from_millis(wait);
             wait = interval;
             // After a stall (or sleep), carry on from now instead of catching up.
             next = next.max(Instant::now());
-            match paces.recv_timeout(next - Instant::now().min(next)) {
-                Ok(ms) => {
+            match woken.recv_timeout(next - Instant::now().min(next)) {
+                Ok(Wake::Pace(ms)) => {
                     (interval, wait) = (ms, ms);
                     next = Instant::now();
                 }
+                Ok(Wake::Taken) => next = Instant::now(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     });
-    pace
+    wake
 }
 
 /// Reads the temperatures, also on a thread of its own: some sensors are slow.
@@ -182,7 +260,7 @@ fn run(
     mut app: App,
     mut model: Model,
     rx: &mpsc::Receiver<Msg>,
-    pace: &Sender<u64>,
+    wake: &Sender<Wake>,
     seen: &Sender<bool>,
 ) -> Result<()> {
     draw(screen, &mut app)?;
@@ -196,7 +274,8 @@ fn run(
         // Handle everything that is waiting, then draw once.
         while let Some(msg) = next {
             match msg {
-                Msg::Sample(s, own) => {
+                Msg::Sample(s, own, unread) => {
+                    drop(unread); // the next one may be measured while this is drawn
                     let at = s.at;
                     app.update(model.sample(*s, own), at);
                     redraw = true;
@@ -214,7 +293,7 @@ fn run(
                         Action::None => {}
                         Action::Quit => return Ok(()),
                         Action::Interval(ms) => {
-                            let _ = pace.send(ms);
+                            let _ = wake.send(Wake::Pace(ms));
                         }
                         Action::Signal {
                             name,
@@ -258,7 +337,7 @@ fn once(rx: &mpsc::Receiver<Msg>, mut model: Model) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(Msg::Sample(s, own)) => view = model.sample(*s, own),
+            Ok(Msg::Sample(s, own, _)) => view = model.sample(*s, own),
             Ok(Msg::Sensors(s)) => model.sensors(s),
             Ok(Msg::Failed(e)) => bail!(e),
             _ => {}
@@ -488,6 +567,86 @@ mod tests {
         let answer = input(&mut app, key('y'), drawn + ms(1000));
         assert!(matches!(answer, Some(Action::Signal { .. })));
         assert_eq!(input(&mut app, Event::FocusGained, drawn), None);
+    }
+
+    #[test]
+    fn only_one_sample_waits_to_be_read() {
+        let (tx, rx) = mpsc::channel();
+        let (wake, woken) = mpsc::channel();
+        let mut samples = Samples {
+            tx: tx.clone(),
+            wake,
+            last: Weak::new(),
+        };
+        let mut measured = 0;
+        let mut next = |samples: &mut Samples| {
+            samples.next(|| {
+                measured += 1;
+                let sample = model::tests::sample(Instant::now(), 0, 0, vec![]);
+                Ok((sample, measured))
+            })
+        };
+        // It is the oldest that stays, and everything else gets through.
+        for _ in 0..10 {
+            assert!(next(&mut samples));
+            tx.send(Msg::Input(Event::FocusGained, Instant::now()))
+                .unwrap();
+        }
+        tx.send(Msg::Failed("x".into())).unwrap();
+        let waiting: Vec<Msg> = rx.try_iter().collect();
+        let numbers = |waiting: &[Msg]| -> Vec<u64> {
+            let number = |m: &Msg| match m {
+                Msg::Sample(_, n, _) => Some(*n),
+                _ => None,
+            };
+            waiting.iter().filter_map(number).collect()
+        };
+        assert_eq!(numbers(&waiting), [1]);
+        assert_eq!(waiting.len(), 12);
+
+        // Once it is taken there is a next one, and that is measured then.
+        assert!(woken.try_recv().is_err());
+        drop(waiting);
+        assert!(matches!(woken.try_recv(), Ok(Wake::Taken)));
+        assert!(next(&mut samples));
+        assert!(next(&mut samples));
+        let waiting: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(numbers(&waiting), [2]);
+        drop(waiting);
+        assert!(woken.try_recv().is_ok());
+
+        // Nobody is woken when none was due, as in ordinary use.
+        assert!(next(&mut samples));
+        drop(rx.try_recv());
+        assert!(woken.try_recv().is_err());
+
+        // Nothing goes on after a failure, which ends wut, or when nobody listens.
+        assert!(!samples.next(|| bail!("broken")));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Failed(why)) if why == "broken"));
+        drop(rx);
+        assert!(!next(&mut samples));
+    }
+
+    #[test]
+    fn a_fresh_sample_follows_when_a_late_one_is_taken() {
+        let (tx, rx) = mpsc::channel();
+        let measure = || Ok((model::tests::sample(Instant::now(), 0, 0, vec![]), 0));
+        let second = Duration::from_secs(1);
+        // The second sample is due after 250 ms, and any other in an hour.
+        let _wake = collect(measure, 3_600_000, tx);
+        let Ok(Msg::Sample(_, _, first)) = rx.recv_timeout(10 * second) else {
+            panic!("no sample");
+        };
+        assert!(rx.recv_timeout(second).is_err());
+        let taken = Instant::now();
+        drop(first);
+        let Ok(Msg::Sample(next, ..)) = rx.recv_timeout(10 * second) else {
+            panic!("no fresh sample");
+        };
+        assert!(next.at >= taken);
+        // And no more than that one: from here on it goes at the usual pace.
+        drop(next);
+        assert!(rx.recv_timeout(second).is_err());
     }
 
     #[test]

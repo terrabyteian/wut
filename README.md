@@ -62,6 +62,10 @@ typing one, and is ignored otherwise. In a terminal that does not, a paste is as
 key presses: `q` in it quits, `t` switches panes, and only stopping is guarded, by that
 half second.
 
+A terminal can stay open and yet stop reading, as when the network under an ssh connection
+dies. wut waits for it. Asked to end meanwhile, with `kill` or ctrl-c, it does so after three
+or four seconds, without waiting any longer.
+
 ## Temperatures
 
 `t` swaps the list of apps for a list of parts: CPU, graphics card, drives,
