@@ -1360,8 +1360,9 @@ fn dialog(f: &mut Buffer, title: &'static str, lines: Vec<Line<'static>>, at: us
     end
 }
 
-fn draw_confirm(f: &mut Buffer, app: &App) {
-    let Some(c) = &app.confirm else { return };
+fn draw_confirm(f: &mut Buffer, app: &mut App) {
+    let Some(c) = &mut app.confirm else { return };
+    c.painted = true;
     let who = match c.targets.as_slice() {
         [one] => format!("{} (pid {})", c.name, one.pid),
         many => format!("all {} processes of {}", many.len(), c.name),
@@ -1427,7 +1428,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("", ""),
             ("↑ ↓  j k", "select, and hold rows still"),
             ("enter  ← →", "open or close an app's processes"),
-            ("x", "stop the selection (asks first)"),
+            ("x", "stop the selection (asks; answer after half a second)"),
             ("/", "filter by name, arguments, user or pid"),
             ("c  g  m  d", "rank by CPU, GPU, memory or disk"),
             ("a", "one row per app, or per process"),
@@ -1533,9 +1534,9 @@ pub mod tests {
             for h in [0, 1, 5, 6, 8, 10, 12, 18, 24, 30, 36, 56, 100] {
                 let mut a = demo();
                 screen(&mut a, w, h);
-                a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                press(&mut a, KeyCode::Down);
                 screen(&mut a, w, h);
-                a.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+                press(&mut a, KeyCode::Char('x'));
                 screen(&mut a, w, h);
                 a.confirm = None;
                 a.help = true;
@@ -1561,7 +1562,7 @@ pub mod tests {
     }
 
     fn press(a: &mut App, code: KeyCode) {
-        a.key(KeyEvent::new(code, KeyModifiers::NONE));
+        a.key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now());
     }
 
     /// A phone held upright, without and with its keyboard, and a small pane.
@@ -1759,6 +1760,23 @@ pub mod tests {
                 press(&mut a, KeyCode::Char('x'));
                 let s = screen(&mut a, w, h).join("\n");
                 for want in ["Stop ", "ask it to quit", "force it", "any other"] {
+                    assert!(s.contains(want), "no {want:?} at {w}×{h} in\n{s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_that_came_too_soon_is_said_beside_the_question() {
+        for (w, h) in [(80, 24), (42, 45), (42, 20)] {
+            for key in ['y', 'f'] {
+                let mut a = demo();
+                press(&mut a, KeyCode::Down);
+                press(&mut a, KeyCode::Char('x'));
+                press(&mut a, KeyCode::Char(key));
+                let s = screen(&mut a, w, h).join("\n");
+                let said = format!("not stopped: {key} came too soon to count");
+                for want in [&said, "ask it to quit", "any other"] {
                     assert!(s.contains(want), "no {want:?} at {w}×{h} in\n{s}");
                 }
             }
@@ -1982,7 +2000,7 @@ pub mod tests {
         });
         let mut a = App::new(host(), 250);
         a.update(View::of(vec![p]), Instant::now());
-        a.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Down);
         let s = screen(&mut a, 200, 24).concat();
         assert!(s.contains("owned"), "{s}");
         assert!(!s.contains(|c: char| c.is_control()), "{s:?}");

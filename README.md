@@ -48,7 +48,7 @@ wut --once                 # one plain-text report, for scripts
 | --- | --- |
 | `↑` `↓` | select; rows hold still while you choose |
 | `enter` | open or close an app |
-| `x` | stop the selection, after asking |
+| `x` | stop the selection, after asking; the answer counts once the question has been up for half a second |
 | `/` | filter by name, arguments, user or pid |
 | `c` `g` `m` `d` | rank by CPU, GPU, memory, disk |
 | `a` | one row per app, or per process |
@@ -56,6 +56,11 @@ wut --once                 # one plain-text report, for scripts
 | `space` | pause |
 | `+` `-` | refresh faster, slower |
 | `?` | help |
+
+Most terminals mark pasted text as such. Then it goes into the filter while you are
+typing one, and is ignored otherwise. In a terminal that does not, a paste is as many
+key presses: `q` in it quits, `t` switches panes, and only stopping is guarded, by that
+half second.
 
 ## Temperatures
 

@@ -11,6 +11,7 @@ use crate::fast::{Map, Set};
 use crate::heat::{Heat, Part};
 use crate::model::{group, Group, PerFigure, Proc, View};
 
+use crate::identity::clean;
 use crate::sys::{Host, ProcKey};
 
 /// Values move with every sample, rows only this often: a table that
@@ -23,6 +24,15 @@ const GLARING: (f64, f64) = (0.05, 1.3);
 /// for is the row you get.
 const HOLD_AFTER_KEY: Duration = Duration::from_secs(4);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
+/// A question has to be on screen this long before it takes an answer. Text that was
+/// pasted or typed ahead comes within milliseconds, and somebody typing into the wrong
+/// window leaves about a quarter of a second between keys. Reading the question and
+/// deciding takes longer than this.
+const READ_FIRST: Duration = Duration::from_millis(500);
+/// Characters a paste can fill the filter up to: enough for a long path. The rest is
+/// dropped. It would match nothing, and with a whole document in the filter every
+/// frame takes seconds.
+const FILTER_HOLDS: usize = 300;
 /// Below 1% of a core a process is idle, and ranking idle ones by CPU would
 /// only be ranking noise. They are ordered by memory instead. The same goes for
 /// the GPU.
@@ -164,6 +174,10 @@ impl std::fmt::Display for Detail {
 pub struct Confirm {
     pub name: Arc<str>,
     pub targets: Vec<ProcKey>,
+    /// It is in the frame that is being drawn. Set by the draw pass.
+    pub painted: bool,
+    /// Since when it has been on the terminal, if it is.
+    seen: Option<Instant>,
 }
 
 /// What the event loop has to do after a key.
@@ -267,6 +281,15 @@ impl App {
 
     pub fn say(&mut self, text: String) {
         self.notice = Some((text, Instant::now()));
+    }
+
+    /// Called when a frame has reached the terminal: not before that can anybody have
+    /// read what it asks.
+    pub fn drawn(&mut self, now: Instant) {
+        if let Some(c) = &mut self.confirm {
+            let painted = std::mem::take(&mut c.painted);
+            c.seen = c.seen.or(Some(now)).filter(|_| painted);
+        }
     }
 
     pub fn selected_index(&self) -> Option<usize> {
@@ -490,19 +513,31 @@ impl App {
             self.confirm = Some(Confirm {
                 name: row.name.clone(),
                 targets,
+                painted: false,
+                seen: None,
             });
         }
     }
 
     // ── Keys ──
 
-    pub fn key(&mut self, key: KeyEvent) -> Action {
+    /// `now` is when the key was read.
+    pub fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
-            KeyCode::Char('z') if ctrl => return Action::Suspend,
+            KeyCode::Char('z') if ctrl => {
+                if let Some(c) = &mut self.confirm {
+                    c.seen = None; // the shell takes the screen
+                }
+                return Action::Suspend;
+            }
             _ if ctrl => return Action::None,
             _ => {}
+        }
+        // Alt-y is no more an answer than ctrl-y, and esc with y right after it looks the same.
+        if self.confirm.is_some() && key.modifiers.intersects(!KeyModifiers::SHIFT) {
+            return Action::None;
         }
         if let Some(confirm) = self.confirm.take() {
             let force = match key.code {
@@ -510,6 +545,14 @@ impl App {
                 KeyCode::Char('f') => true,
                 _ => return Action::None,
             };
+            let read = |t| now.saturating_duration_since(t) >= READ_FIRST;
+            if !confirm.seen.is_some_and(read) {
+                // It stays, so that nobody takes it for answered.
+                self.confirm = Some(confirm);
+                let key = if force { 'f' } else { 'y' };
+                self.say(format!("not stopped: {key} came too soon to count"));
+                return Action::None;
+            }
             return Action::Signal {
                 name: confirm.name,
                 targets: confirm.targets,
@@ -608,8 +651,19 @@ impl App {
             }
             _ => return Action::None,
         }
-        self.key_at = Some(Instant::now());
+        self.key_at = Some(now);
         Action::None
+    }
+
+    /// Text is for the filter while that is being typed, and means nothing elsewhere.
+    /// A line break in it is dropped like any control character: it is not the enter
+    /// key, or the rest of the text would be taken for commands.
+    pub fn paste(&mut self, text: &str) {
+        if self.typing {
+            let room = FILTER_HOLDS.saturating_sub(self.filter.chars().count());
+            self.filter.extend(clean(text).chars().take(room));
+            self.refresh();
+        }
     }
 
     fn heat_key(&mut self, code: KeyCode) -> Action {
@@ -777,7 +831,17 @@ pub mod tests {
     }
 
     fn press(a: &mut App, code: KeyCode) -> Action {
-        a.key(KeyEvent::new(code, KeyModifiers::NONE))
+        press_at(a, code, Instant::now())
+    }
+
+    fn press_at(a: &mut App, code: KeyCode, now: Instant) -> Action {
+        a.key(KeyEvent::new(code, KeyModifiers::NONE), now)
+    }
+
+    /// Puts what there is to see on a screen of this size.
+    fn show(a: &mut App, (w, h): (u16, u16), now: Instant) {
+        crate::ui::tests::screen(a, w, h);
+        a.drawn(now);
     }
 
     fn names(a: &App) -> Vec<&str> {
@@ -843,11 +907,104 @@ pub mod tests {
         press(&mut a, KeyCode::Char('x'));
         assert_eq!(a.selected_proc().unwrap().key.pid, 11);
         press(&mut a, KeyCode::Char('n'));
-        press(&mut a, KeyCode::Char('x'));
-        let Action::Signal { targets, force, .. } = press(&mut a, KeyCode::Char('y')) else {
+        let t = Instant::now();
+        press_at(&mut a, KeyCode::Char('x'), t);
+        show(&mut a, (80, 24), t);
+        let y = press_at(&mut a, KeyCode::Char('y'), t + READ_FIRST);
+        let Action::Signal { targets, force, .. } = y else {
             panic!()
         };
         assert_eq!((targets[0].pid, targets.len(), force), (11, 1, false));
+        assert!(a.confirm.is_none());
+    }
+
+    #[test]
+    fn a_question_takes_an_answer_once_it_could_be_read() {
+        let ms = Duration::from_millis;
+        let (screen, tiny) = ((80, 24), (20, 5));
+        let t = Instant::now();
+        let ask = || {
+            let mut a = app(vec![proc(10, "x", 0.5, 1)]);
+            press_at(&mut a, KeyCode::Down, t);
+            press_at(&mut a, KeyCode::Char('x'), t);
+            a
+        };
+        // Whether it is answered; if not, it is still there.
+        let answer = |a: &mut App, key, now| {
+            let action = press_at(a, KeyCode::Char(key), now);
+            let answered = matches!(action, Action::Signal { force, .. } if force == (key == 'f'));
+            assert_eq!(a.confirm.is_none(), answered);
+            answered
+        };
+
+        // Time counts from the first frame it is in, not from the key that asked.
+        for key in ['y', 'f'] {
+            let mut a = ask();
+            let drawn = t + ms(3000);
+            assert!(!answer(&mut a, key, drawn));
+            show(&mut a, screen, drawn);
+            assert!(!answer(&mut a, key, t)); // read before that, handled after it
+            assert!(!answer(&mut a, key, drawn + ms(1)));
+            show(&mut a, screen, drawn + ms(250));
+            // Half a second, as the help and the README say.
+            assert!(!answer(&mut a, key, drawn + ms(499)));
+            assert!(answer(&mut a, key, drawn + ms(500)));
+        }
+
+        // Another question starts over.
+        let mut a = ask();
+        show(&mut a, screen, t);
+        press_at(&mut a, KeyCode::Char('n'), t + ms(3000));
+        press_at(&mut a, KeyCode::Char('x'), t + ms(3000));
+        assert!(!answer(&mut a, 'y', t + ms(3000)));
+
+        // So does one that went off the screen: too small, or left to the shell.
+        let mut a = ask();
+        show(&mut a, screen, t);
+        show(&mut a, tiny, t + ms(3000));
+        assert!(!answer(&mut a, 'y', t + ms(4000)));
+        show(&mut a, screen, t + ms(4000));
+        assert!(!answer(&mut a, 'y', t + ms(4001)));
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(a.key(ctrl_z, t + ms(5000)), Action::Suspend);
+        assert!(!answer(&mut a, 'y', t + ms(6000)));
+        show(&mut a, screen, t + ms(6000));
+        assert!(answer(&mut a, 'y', t + ms(6000) + READ_FIRST));
+    }
+
+    #[test]
+    fn a_key_with_a_modifier_is_no_answer() {
+        let mut a = app(vec![proc(10, "x", 0.5, 1)]);
+        let t = Instant::now();
+        press_at(&mut a, KeyCode::Down, t);
+        press_at(&mut a, KeyCode::Char('x'), t);
+        show(&mut a, (80, 24), t);
+        let later = t + Duration::from_secs(3);
+        for with in [
+            KeyModifiers::ALT,
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SUPER,
+        ] {
+            for key in ['y', 'f', 'n'] {
+                let key = KeyEvent::new(KeyCode::Char(key), with);
+                assert_eq!(a.key(key, later), Action::None, "{key:?}");
+                assert!(a.confirm.is_some(), "{key:?}");
+            }
+        }
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT);
+        assert!(matches!(a.key(y, later), Action::Signal { .. }));
+    }
+
+    #[test]
+    fn text_that_arrives_at_once_answers_no_question() {
+        for text in ["jxy", "jxf", "just use the proxy", "k: oxford", "jxyyffyf"] {
+            let mut a = app(vec![proc(10, "x", 0.5, 1), proc(11, "y", 0.4, 1)]);
+            for c in text.chars() {
+                let action = press(&mut a, KeyCode::Char(c));
+                assert!(!matches!(action, Action::Signal { .. }), "{text:?}");
+            }
+        }
     }
 
     #[test]
@@ -925,6 +1082,39 @@ pub mod tests {
         assert_eq!(names(&a), ["bash"]);
         press(&mut a, KeyCode::Esc);
         assert_eq!((a.typing, a.rows.len()), (false, 2));
+    }
+
+    #[test]
+    fn pasted_text_goes_into_the_filter_and_nowhere_else() {
+        let mut a = app(vec![proc(3, "xterm", 0.5, 1), proc(4, "bash", 0.4, 9)]);
+        press(&mut a, KeyCode::Down);
+        a.paste("/jxyq");
+        assert_eq!((a.typing, a.confirm.is_none()), (false, true));
+        press(&mut a, KeyCode::Char('x'));
+        a.paste("n"); // is not an answer either
+        assert!(a.confirm.is_some());
+        press(&mut a, KeyCode::Esc);
+
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char('x'));
+        a.paste("te\x1b\u{202e}r\r\nm\n");
+        assert_eq!((a.typing, a.filter.as_str()), (true, "xterm"));
+        assert_eq!(names(&a), ["xterm"]);
+    }
+
+    #[test]
+    fn a_large_paste_does_not_hold_everything_up() {
+        let mut a = app(vec![proc(3, "xterm", 0.5, 1)]);
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char('x'));
+        let start = Instant::now();
+        for _ in 0..2 {
+            a.paste(&"é".repeat(1 << 20));
+            assert_eq!(a.filter.chars().count(), 300);
+            show(&mut a, (80, 24), start); // what took minutes was drawing it
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(a.filter, format!("x{}", "é".repeat(299)));
     }
 
     #[test]
@@ -1014,9 +1204,9 @@ pub mod tests {
             (false, Action::Quit)
         );
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-        assert_eq!(a.key(ctrl('c')), Action::Quit);
-        assert_eq!(a.key(ctrl('z')), Action::Suspend);
-        assert_eq!(a.key(ctrl('x')), Action::None);
+        assert_eq!(a.key(ctrl('c'), Instant::now()), Action::Quit);
+        assert_eq!(a.key(ctrl('z'), Instant::now()), Action::Suspend);
+        assert_eq!(a.key(ctrl('x'), Instant::now()), Action::None);
     }
 
     #[test]

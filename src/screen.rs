@@ -8,6 +8,7 @@
 use std::io::{self, stdout, BufWriter, Stdout};
 
 use crossterm::cursor::{Hide, Show};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -25,10 +26,11 @@ pub struct Screen {
     next: Buffer,
 }
 
-/// Takes over the terminal.
+/// Takes over the terminal. It is asked to mark what is pasted, or that would arrive
+/// as so many key presses.
 fn enter() -> io::Result<()> {
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, Hide)
+    execute!(stdout(), EnterAlternateScreen, Hide, EnableBracketedPaste)
 }
 
 /// Gives the terminal back, as much of it as still can be. The panic hook calls this,
@@ -36,7 +38,7 @@ fn enter() -> io::Result<()> {
 /// and when the terminal is gone, that fails too.
 fn leave() -> io::Result<()> {
     let settings = disable_raw_mode();
-    execute!(stdout(), LeaveAlternateScreen, Show)?;
+    execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show)?;
     settings
 }
 
