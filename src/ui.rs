@@ -548,17 +548,20 @@ fn meters(app: &App, width: usize, two: bool) -> Vec<Line<'static>> {
     let full = |fraction: f64, parts: Vec<(f64, Color)>| {
         let mut spans =
             vec![Span::from(fit(&format!("{:>digits$.0}%", fraction * 100.0), before)).bold()];
-        let mut used = 0;
-        for (i, (part, color)) in parts.iter().enumerate() {
-            // Only the last part gets a fractional edge; the others butt together.
-            let text = if i + 1 == parts.len() {
-                let end: f64 = parts.iter().map(|p| p.0).sum();
-                bar(end - used as f64 / bar_width as f64, bar_width - used)
+        // One bar for the sum, cut into colors: parts rounded one by one would not add up.
+        let end: f64 = parts.iter().map(|p| p.0).sum();
+        let cells: Vec<char> = bar(end, bar_width).chars().collect();
+        let (mut used, mut sum) = (0, 0.0);
+        for (part, color) in parts {
+            sum += part;
+            // The last part that is not zero gets the fractional edge; the others butt together.
+            let to = if sum >= end {
+                cells.len()
             } else {
-                "█".repeat(((part * bar_width as f64).round() as usize).min(bar_width - used))
+                ((sum * bar_width as f64).round() as usize).min(cells.len())
             };
-            used += columns(&text);
-            spans.push(Span::from(text).fg(*color));
+            spans.push(Span::from(String::from_iter(&cells[used..to])).fg(color));
+            used = to;
         }
         spans.push(Span::styled("░".repeat(bar_width - used), dim()));
         spans
@@ -1748,6 +1751,94 @@ pub mod tests {
                 [0, 6, 18].contains(&shown),
                 "{shown} cores at width {w}: {line}"
             );
+        }
+    }
+
+    /// `parts` are gigabytes of 16: apps, wired, packed.
+    fn with_memory(parts: [u64; 3]) -> App {
+        let mut a = demo();
+        let [app, wired, compressed] = parts.map(|gb| gb << 30);
+        a.view.memory = Memory {
+            total: 16 << 30,
+            app,
+            wired,
+            compressed,
+            ..Memory::default()
+        };
+        a
+    }
+
+    /// The number beside a memory bar in percent, the cells it fills, and its width.
+    fn memory_bar(parts: [u64; 3], w: u16, h: u16) -> (f64, f64, usize) {
+        let s = screen(&mut with_memory(parts), w, h);
+        let mut lines = s
+            .iter()
+            .filter_map(|l| l.trim_start().strip_prefix("Memory"));
+        let (number, rest) = lines.next().unwrap().split_once('%').unwrap();
+        let bar = rest.trim_start().chars();
+        let cells: Vec<_> = bar.take_while(|c| ('█'..='░').contains(c)).collect();
+        // From a full block to one eighth, the characters are in order.
+        let eighths = |c: &char| match c {
+            '█'..='▏' => '▏' as u32 - *c as u32 + 1,
+            _ => 0,
+        };
+        let filled = f64::from(cells.iter().map(eighths).sum::<u32>()) / 8.0;
+        (number.trim().parse().unwrap(), filled, cells.len())
+    }
+
+    #[test]
+    fn the_memory_bar_is_as_long_as_its_number_says() {
+        for (w, h) in [(80, 24), (120, 40), (42, 45), (42, 20)] {
+            for parts in [
+                [10, 1, 4],
+                [2, 2, 10],
+                [4, 4, 4],
+                [1, 1, 14],
+                [0, 0, 8],
+                // Nothing is packed on Linux.
+                [8, 0, 0],
+                [10, 2, 0],
+                [11, 2, 0],
+                [12, 3, 0],
+                [13, 2, 0],
+            ] {
+                let (number, filled, width) = memory_bar(parts, w, h);
+                let shown = filled / width as f64 * 100.0;
+                // The number is rounded to one percent, the bar to an eighth of a cell.
+                let rounding = 0.5 + 100.0 / 16.0 / width as f64;
+                assert!(
+                    (shown - number).abs() <= rounding + 1e-9,
+                    "{parts:?} at {w}×{h}: {number}%, but {filled} of {width} cells = {shown:.1}%"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_memory_that_is_zero_has_no_color() {
+        for (w, h) in [(80, 24), (120, 40), (42, 45), (42, 20)] {
+            for (parts, packed) in [([10, 1, 4], true), ([9, 1, 0], false), ([7, 2, 0], false)] {
+                let mut b = Buffer::empty(Rect::new(0, 0, w, h));
+                draw(&mut b, &mut with_memory(parts));
+                let drawn = b.content.iter().any(|c| c.fg == COMPRESSED);
+                assert_eq!(drawn, packed, "{parts:?} at {w}×{h}");
+            }
+        }
+    }
+
+    /// The first parts can take every cell, and nothing promises that the parts add
+    /// up to no more than there is.
+    #[test]
+    fn a_full_memory_bar_stays_within_its_width() {
+        for (w, h, width) in [(80, 24, 22), (120, 40, 30)] {
+            for parts in [[16, 0, 0], [15, 1, 0], [12, 4, 1], [16, 16, 16]] {
+                let (_, filled, cells) = memory_bar(parts, w, h);
+                assert_eq!(
+                    (filled, cells),
+                    (width as f64, width),
+                    "{parts:?} at {w}×{h}"
+                );
+            }
         }
     }
 
