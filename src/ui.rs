@@ -940,6 +940,15 @@ fn at_least(partial: bool, sum: String) -> String {
     }
 }
 
+/// An estimate can be too high, so it is not "at least" even if somebody is left out.
+fn mark_memory(estimated: bool, partial: bool, sum: String) -> String {
+    if estimated {
+        format!("~{sum}")
+    } else {
+        at_least(partial, sum)
+    }
+}
+
 fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
     let idle = row.cpu.unwrap_or(0.0) < IDLE;
     let mut name = match (row.child, row.count) {
@@ -997,7 +1006,8 @@ fn table_row(row: &Row, c: &Columns, scale: f64) -> Line<'static> {
         Some(g) => percent(g),
     };
     let gpu = at_least(row.partial.gpu, gpu);
-    let memory = at_least(row.partial.memory, row.memory.map_or("–".into(), bytes));
+    let memory = row.memory.map_or("–".into(), bytes);
+    let memory = mark_memory(row.memory_estimated, row.partial.memory, memory);
     let disk = match row.disk {
         None => "–".into(),
         Some(d) if d < 1000.0 => "0".into(),
@@ -1078,7 +1088,10 @@ fn amount_text(by: Sort, g: &Group, amount: f64) -> String {
         Sort::Disk => (g.partial.disk, format!("{}/s", decimal(amount))),
         Sort::Cpu => (g.partial.cpu, percent(amount)),
         Sort::Gpu => (g.partial.gpu, percent(amount)),
-        Sort::Memory => (g.partial.memory, bytes(amount as u64)),
+        Sort::Memory => {
+            let memory = bytes(amount as u64);
+            return mark_memory(g.memory_estimated, g.partial.memory, memory);
+        }
     };
     at_least(partial, text)
 }
@@ -1422,7 +1435,7 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("100% GPU", "all the time of a whole graphics processor"),
             ("Averages", "CPU, GPU and disk are over the last second"),
             ("Memory", WORDS.process_memory),
-            ("~", "estimated: CPU time that no visible process used"),
+            ("~", WORDS.estimated),
             ("≥", "at least: part of the app is unknown"),
             ("–", "unknown: the system will not say without sudo"),
             ("", ""),
@@ -1966,6 +1979,41 @@ pub mod tests {
                 assert!(below.contains(want), "no {want:?} at {w}×{h} in\n{s}");
             }
         }
+    }
+
+    /// As with forked processes on Linux that are not ours.
+    #[test]
+    fn memory_that_may_be_counted_twice_is_marked_as_an_estimate() {
+        let mut procs = vec![
+            proc(1, "forky", 0.5, 400),
+            proc(2, "forky", 0.0, 400),
+            proc(3, "seen", 0.4, 100),
+            proc(4, "both", 0.3, 300),
+            proc(5, "both", 0.0, 0),
+        ];
+        for i in [0, 1, 3] {
+            procs[i].memory_estimated = true;
+        }
+        procs[4].memory = None;
+        procs[4].withheld.memory = true;
+        let mut a = App::new(host(), 250);
+        a.sort = Sort::Memory;
+        a.update(View::of(procs), Instant::now());
+        for (w, h) in [(80, 24), (42, 45), (42, 20)] {
+            let s = screen(&mut a, w, h);
+            let row = |name| s.iter().find(|l| l.contains(name)).unwrap();
+            assert!(row("forky ×2").contains(" ~800 MB"), "{w}×{h}\n{s:#?}");
+            // It can be too high, so it is not "at least" either.
+            assert!(row("both ×2").contains(" ~300 MB"), "{w}×{h}\n{s:#?}");
+            assert!(row("seen").contains("  100 MB"), "{w}×{h}\n{s:#?}");
+            let s = s.join("\n");
+            let below = &s[s.find("Most memory").unwrap()..];
+            assert!(below.contains("~800 MB"), "{w}×{h}\n{s}");
+            assert!(!s.contains('≥'), "{w}×{h}\n{s}");
+        }
+        press(&mut a, KeyCode::Char('a'));
+        let s = screen(&mut a, 80, 24).join("\n");
+        assert_eq!(s.matches(" ~400 MB").count(), 2, "{s}");
     }
 
     #[test]

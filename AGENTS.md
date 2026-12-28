@@ -24,8 +24,9 @@ hopping around. Weigh every change against that:
   `linux.rs` supply them. A `Thermometer` (`smc.rs`; `hwmon.rs` with `nvml.rs`) reads the sensors
   on a thread of its own; `drm.rs` and `nvml.rs` say whom a graphics card works for on
   Linux, `iokit.rs` on macOS; `unix.rs` is what both do the same way, `quiet.rs`
-  decides which idle processes can go unread, and `inherit.rs` keeps what a child did to
-  the disk from being shown again on its parent (Linux). Wording that differs between
+  decides which idle processes can go unread, `inherit.rs` keeps what a child did to
+  the disk from being shown again on its parent (Linux), and `sharing.rs` counts memory
+  once that forked processes share (Linux). Wording that differs between
   systems is in `sys::WORDS`.
 - `src/args.rs`: the command line, by hand: a library for three flags was a third of
   the program. The binary is about 1 MB; look at its size before adding a dependency.

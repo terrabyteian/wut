@@ -91,17 +91,35 @@ A part near the limit it reports also shows up in the top line of the usage scre
 - **GPU**: 100% is a whole graphics processor. Also an average over the last second. The
   column is only there where the system says whom the GPU works for. On macOS the GPU line at the
   top is what they add up to. On Linux it is the driver's own figure, which can differ.
-- **Memory**: what would come back if the process quit. On macOS that is the
-  physical footprint, the figure Activity Monitor shows; on Linux it is
-  resident minus shared memory. Neither is RSS, which counts shared libraries
-  once per process. File cache counts as available in the machine's total.
-- **`–`** means the system will not say. It is never shown as 0.
+- **Memory**: what a process holds itself. Files and libraries that many programs use are
+  not in it, so it is less than RSS. On macOS it is the physical footprint, the figure
+  Activity Monitor shows. On Linux it is resident memory without files and shared memory.
+  File cache counts as available in the machine's total.
+- **Memory of forked processes** (Linux): the workers of gunicorn or php-fpm, or Redis while
+  it saves, share memory with the process they were forked from until one of them changes it.
+  wut divides that between them, so that an app's total is what the app takes. If you stop
+  one worker, less than its figure comes back, as the others still use what it shared. How
+  much is shared is read again every 3 seconds while they are at work, or less often if they
+  are many or very large. In between you see what was read last. wut does this for each
+  process together with those that were forked from it. If the forked ones hold less than 16 MB
+  together, what they share is not divided but counted in each. An app that is made of many
+  such small groups can be shown with a good deal too much.
+- **`~`** before a figure of memory (Linux) means that it is not known exactly. Either the
+  app is changing: since the last reading processes came, went, grew or shrank by 16 MB or
+  more, or that reading differed from the one before by as much. The mark goes when a reading
+  finds the app steady. Or the system does not tell how much is shared, as it does only to
+  the owner of a process and to root. Then what is shared is counted in each process, and the
+  figure is too high. In the table of `wut --once` the `~` is directly before the number, so
+  a script that reads numbers has to take it off first.
+- **`–`** means unknown: the system will not say, or (Linux) the process was forked and what
+  it holds has not been read yet. That takes up to 3 seconds, or longer with very large
+  processes: 8 seconds for eight that share 4 GB. It is never shown as 0.
 - **`≥`** before the figure of an app means at least that much: the system will not say
   what some of its processes use, and this is the sum of the others. The table of
   `wut --once` has `>=` there, directly before the number, so a script that reads
   numbers has to take it off first. To make room for it, the CPU, GPU, memory and disk
   columns are each one character wider than up to 0.4.0.
-- **short-lived processes** (`~`) is CPU time that no visible process used:
+- **short-lived processes** (also with `~`) is CPU time that no visible process used:
   programs that started and finished between two refreshes, as in a build. In a
   container it reads **hidden processes**, because there it is mostly the rest
   of the machine.
@@ -114,10 +132,12 @@ kernel keeps of every process, as live as those of your own. Their disk use is o
 known per service, so where hidden processes share one (the kernel and `launchd`, for
 example) it stays unknown.
 
-**Linux** hides the disk use of other users' processes, and on AMD and Intel also their
-GPU use. The load of the whole GPU is shown for AMD, and for NVIDIA with its own driver;
-Intel's needs root. GPU use per app is shown for those two as well, for Intel with the
-`i915` driver (not yet `xe`), and on a Raspberry Pi.
+**Linux** hides the disk use of other users' processes, how much memory they share if
+they were forked (see `~` above), and on AMD and Intel also their GPU use. In a
+container root may not see these either, unless the container has the `SYS_PTRACE`
+capability. The load of the whole GPU is shown for AMD, and for NVIDIA with its own
+driver; Intel's needs root. GPU use per app is shown for those two as well, for Intel
+with the `i915` driver (not yet `xe`), and on a Raspberry Pi.
 
 ## Cost
 
@@ -127,6 +147,11 @@ second. The title line shows what wut is using right now.
 
 Idle processes are read twice a second, or up to four times when something is using CPU
 time that the ones being watched do not explain.
+
+On Linux, how much memory forked processes share is read on a thread of its own. That takes
+up to 1% of a core for each app that forks and is at work, or for each such group in it, so
+with many of them it adds up: 20 groups of eight busy processes took 2.4% more. While
+a process is read, its own requests for memory have to wait: 9 ms for one with 4 GB.
 
 ## License
 
