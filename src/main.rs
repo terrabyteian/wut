@@ -87,7 +87,7 @@ fn main() -> Result<()> {
                 return;
             }
         }
-        STOP.store(true, Ordering::Relaxed); // the terminal is gone
+        STOP.store(true, Ordering::Relaxed); // no keys to be had; a closed terminal does not end up here
     });
     let mut screen = Screen::open()?;
     let mut app = App::new(host, cli.interval);
@@ -95,8 +95,12 @@ fn main() -> Result<()> {
         app.pane = Pane::Heat;
     }
     let result = run(&mut screen, app, model, &rx, &pace, &seen);
-    ratatui::restore();
-    result
+    drop(screen); // gives the terminal back
+    match result {
+        // Closing the window is a way to quit.
+        Err(e) if e.downcast_ref().is_some_and(screen::is_gone) => Ok(()),
+        result => result,
+    }
 }
 
 /// Samples on its own thread, so a slow terminal never delays a measurement.

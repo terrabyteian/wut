@@ -3,8 +3,10 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Child, Command, Output, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WUT: &str = env!("CARGO_BIN_EXE_wut");
@@ -14,7 +16,8 @@ const SHOW_CURSOR: &str = "\x1b[?25h";
 /// wut in a terminal of its own.
 struct Terminal {
     child: Child,
-    keys: File,
+    /// Our end, and the only lasting hold on it: dropping this closes the terminal.
+    keys: Arc<File>,
     screen: Receiver<Vec<u8>>,
     seen: String,
     before: libc::termios,
@@ -31,8 +34,34 @@ fn settings(fd: &OwnedFd) -> libc::termios {
     }
 }
 
+/// Waits for something to read, but never long.
+fn readable(file: &File) -> bool {
+    let mut p = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one entry, and the pointer is to a local.
+    unsafe { libc::poll(&mut p, 1, 20) > 0 }
+}
+
 impl Terminal {
     fn open(args: &[&str]) -> Self {
+        let mut command = Command::new(WUT);
+        command.args(args);
+        Terminal::start(command, false)
+    }
+
+    /// wut as the child of a shell that owns the terminal. How wut ended is written to
+    /// the shell's stderr by a second one, which outlives the hangup.
+    fn open_in_shell(args: &str) -> Self {
+        let mut command = Command::new("/bin/sh");
+        let script = format!("(trap '' HUP; \"$0\" {args} 2>&1; echo $? >&2); :");
+        command.args(["-c", &script, WUT]);
+        Terminal::start(command, true)
+    }
+
+    fn start(mut command: Command, shell: bool) -> Self {
         let (mut ours, mut theirs) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 30,
@@ -52,17 +81,43 @@ impl Terminal {
         };
         let before = settings(&theirs);
         let end = || Stdio::from(theirs.try_clone().unwrap());
-        let mut command = Command::new(WUT);
-        command.args(args).stdin(end()).stdout(end()).stderr(end());
+        command.stdin(end()).stdout(end());
+        command.stderr(if shell { Stdio::piped() } else { end() });
+        // A session of its own, or wut could reach the terminal the tests are run in: it
+        // turns to /dev/tty when its own is gone.
+        // SAFETY: only calls that are allowed between fork and exec, on locals.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if shell {
+                    if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Held back, so that wut has to find out without it. So it does on
+                    // macOS; the usual shell on Linux lets the signal through again.
+                    let mut held = std::mem::zeroed();
+                    libc::sigemptyset(&mut held);
+                    libc::sigaddset(&mut held, libc::SIGHUP);
+                    libc::sigprocmask(libc::SIG_BLOCK, &held, std::ptr::null_mut());
+                }
+                Ok(())
+            });
+        }
         let child = command.spawn().unwrap();
-        let keys = File::from(ours);
-        let mut out = keys.try_clone().unwrap();
+        let keys = Arc::new(File::from(ours));
+        let out = Arc::downgrade(&keys);
         let (tx, screen) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0; 1 << 16];
-            while let Ok(n @ 1..) = out.read(&mut buf) {
-                if tx.send(buf[..n].to_vec()).is_err() {
-                    return;
+            while let Some(out) = out.upgrade() {
+                if !readable(&out) {
+                    continue;
+                }
+                match (&*out).read(&mut buf) {
+                    Ok(n @ 1..) if tx.send(buf[..n].to_vec()).is_ok() => {}
+                    _ => return,
                 }
             }
         });
@@ -91,20 +146,32 @@ impl Terminal {
     }
 
     fn press(&mut self, keys: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
+        (&*self.keys).write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Closes the window: when this returns, the terminal is gone.
+    fn close(&mut self) {
+        self.keys = Arc::new(File::open("/dev/null").unwrap());
+        while self.screen.recv().is_ok() {} // until the reader has let go of it too
+    }
+
+    /// Waits until it has ended by itself.
+    #[track_caller]
+    fn status(&mut self) -> ExitStatus {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// It ends well, and leaves the terminal as it was.
     #[track_caller]
     fn gives_the_terminal_back(mut self) {
-        let end = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < end, "still running");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = self.status();
         assert!(status.success(), "{status}");
         while let Ok(bytes) = self.screen.recv_timeout(Duration::from_millis(200)) {
             self.seen.push_str(&String::from_utf8_lossy(&bytes));
@@ -148,6 +215,47 @@ fn a_signal_ends_it_like_a_key_does() {
     // SAFETY: takes plain integers.
     unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) };
     t.gives_the_terminal_back();
+}
+
+#[test]
+fn a_closed_terminal_ends_it_like_a_key_does() {
+    // It finds out from a frame that cannot be drawn.
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_for("Most memory");
+    t.close();
+    let status = t.status();
+    assert!(status.success(), "{status}");
+
+    // Or, when the next frame is far away, from a signal. The system sends that to
+    // those whose controlling terminal it was, which this one is not.
+    let mut t = Terminal::open(&["-i", "10000"]);
+    t.wait_for("Most memory");
+    t.close();
+    // SAFETY: takes plain integers.
+    unsafe { libc::kill(t.child.id() as i32, libc::SIGHUP) };
+    let status = t.status();
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn it_ends_well_when_the_shell_goes_first() {
+    let mut t = Terminal::open_in_shell("-i 100");
+    t.wait_for("Most memory");
+    // On macOS this alone takes the terminal away, and with other errors than closing it.
+    t.child.kill().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    t.close();
+    let mut said = t.child.stderr.take().unwrap();
+    let (tx, status) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = said.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let status = status.recv_timeout(Duration::from_secs(10));
+    // SAFETY: takes plain integers. The shell has not been waited for, so the group is ours.
+    unsafe { libc::kill(-(t.child.id() as i32), libc::SIGKILL) };
+    assert_eq!(status.as_deref(), Ok("0\n"));
 }
 
 #[test]

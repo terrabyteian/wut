@@ -7,9 +7,11 @@
 
 use std::io::{self, stdout, BufWriter, Stdout};
 
-use crossterm::cursor::Show;
+use crossterm::cursor::{Hide, Show};
 use crossterm::execute;
-use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
@@ -23,22 +25,44 @@ pub struct Screen {
     next: Buffer,
 }
 
+/// Takes over the terminal.
+fn enter() -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, Hide)
+}
+
+/// Gives the terminal back, as much of it as still can be. The panic hook calls this,
+/// so it must not panic. `ratatui::restore` does: it reports a failure with `eprintln!`,
+/// and when the terminal is gone, that fails too.
+fn leave() -> io::Result<()> {
+    let settings = disable_raw_mode();
+    execute!(stdout(), LeaveAlternateScreen, Show)?;
+    settings
+}
+
+/// Whether drawing failed because there is no terminal any more. Writing to one that
+/// was closed is EIO. The other two are what macOS says once the shell that owned the
+/// terminal has ended: ENOTTY for its size and settings, ENXIO for `/dev/tty`.
+pub fn is_gone(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EIO | libc::ENOTTY | libc::ENXIO)
+    )
+}
+
 impl Screen {
-    /// Takes over the terminal; `ratatui::restore` gives it back.
+    /// Takes over the terminal, until this is dropped or anything panics.
     pub fn open() -> io::Result<Self> {
-        drop(ratatui::try_init()?);
-        // That also gives the terminal back in a panic, but not the cursor.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = execute!(stdout(), Show);
+            let _ = leave();
             hook(info);
         }));
+        enter()?;
         // Enough for any frame, so the terminal never shows half of one.
         let out = BufWriter::with_capacity(1 << 16, stdout());
-        let mut terminal = CrosstermBackend::new(out);
-        terminal.hide_cursor()?;
         Ok(Screen {
-            terminal,
+            terminal: CrosstermBackend::new(out),
             shown: Buffer::default(),
             next: Buffer::default(),
         })
@@ -46,13 +70,10 @@ impl Screen {
 
     /// Hands the terminal back to the shell until it resumes us.
     pub fn suspend(&mut self) -> io::Result<()> {
-        self.terminal.show_cursor()?;
-        ratatui::restore();
+        leave()?;
         // SAFETY: stops this process until the shell resumes it.
         unsafe { libc::raise(libc::SIGTSTP) };
-        enable_raw_mode()?;
-        execute!(self.terminal, EnterAlternateScreen)?;
-        self.terminal.hide_cursor()?;
+        enter()?;
         self.next = Buffer::default(); // so that all of it is drawn again
         Ok(())
     }
@@ -76,7 +97,10 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.terminal.show_cursor();
+        // In a panic the hook has done it, and what it said since would be overwritten.
+        if !std::thread::panicking() {
+            let _ = leave(); // there is nobody to tell if the terminal is gone
+        }
     }
 }
 
@@ -183,6 +207,17 @@ mod tests {
     use super::*;
     use ratatui::style::Stylize;
     use ratatui::text::Span;
+
+    #[test]
+    fn a_terminal_that_is_gone_is_told_from_other_errors() {
+        for gone in [libc::EIO, libc::ENOTTY, libc::ENXIO] {
+            assert!(is_gone(&io::Error::from_raw_os_error(gone)), "{gone}");
+        }
+        for other in [libc::EAGAIN, libc::EBADF, libc::ENOSPC, libc::EPERM] {
+            assert!(!is_gone(&io::Error::from_raw_os_error(other)), "{other}");
+        }
+        assert!(!is_gone(&io::Error::other("no number")));
+    }
 
     #[test]
     fn plain_characters_are_one_column_wide() {
