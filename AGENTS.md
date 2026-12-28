@@ -31,6 +31,8 @@ hopping around. Weigh every change against that:
 - `src/args.rs`: the command line, by hand: a library for three flags was a third of
   the program. The binary is about 1 MB; look at its size before adding a dependency.
 - `src/identity.rs`: which app a process belongs to, and what to call it.
+- `src/origin.rs`: whether the processes of a row are one program: a mark for different
+  places, a list for the question before a stop. No I/O either.
 - `src/model.rs`: counters to rates, and grouping. `src/heat.rs`: temperatures over
   time. No I/O in either.
 - `src/app.rs`, `src/ui.rs`: input and state, then drawing; `src/ui/heat.rs` is the
@@ -43,7 +45,9 @@ hopping around. Weigh every change against that:
   program in a terminal of its own. Parsers take text, so they can be tested on
   fixtures; the collectors are also tested against the machine they run on.
 - Text from outside (names, paths, arguments) goes through `identity::clean` before
-  it is stored: anybody can put escape sequences in a name.
+  it is stored: anybody can put escape sequences in a name. The exception is
+  `Identity::place`, which is compared byte by byte: only `identity::printable` makes
+  text for the screen of it.
 - Every `unsafe` block has a `SAFETY:` comment. Clippy has no warnings.
 - `Shape` in `src/ui.rs` decides when the screen is narrow (under 80 columns) or tall
   (more height than width); short screens go by their height. From 80×24 up, a screen

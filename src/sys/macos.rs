@@ -13,7 +13,7 @@ use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
-use crate::identity::{clean, describe, Raw};
+use crate::identity::{clean, describe, place, Raw};
 
 /// `sizeof(struct kinfo_proc)` and the offsets we read, checked against the
 /// SDK headers with `offsetof`. libc does not define this struct for macOS.
@@ -436,36 +436,30 @@ impl Collector {
     fn read_identity(&mut self, entry: &Entry) -> Identity {
         let pid = entry.key.pid;
         let comm = c_text(&entry.comm);
-        let path = pid_path(pid);
+        let file = pid_path(pid);
         let args = self.args(pid);
         let responsible = self
             .responsible
-            .filter(|_| path.contains(".xpc/"))
+            .filter(|_| file.windows(5).any(|w| w == b".xpc/"))
             // SAFETY: takes a pid by value and returns a pid or an error.
             .map(|f| unsafe { f(pid) })
             .filter(|&r| r > 0 && r != pid)
             .map(pid_path);
-        let (group, name, detail) = describe(&Raw {
-            comm: &comm,
-            path: &path,
-            args: &args,
-            responsible: responsible.as_deref(),
-            program: None,
-            home: &self.home,
-        });
         let user = self
             .users
             .entry(entry.uid)
             .or_insert_with(|| user_name(entry.uid).into())
             .clone();
-        Identity {
-            group: group.into(),
-            name: name.into(),
-            detail: detail.into(),
-            path: clean(&path),
+        let responsible = responsible.as_deref();
+        identity(
+            &comm,
+            &file,
+            &args,
+            responsible,
+            &self.home,
             user,
-            ppid: entry.ppid,
-        }
+            entry.ppid,
+        )
     }
 
     /// Empty for other users' processes unless we are root.
@@ -675,11 +669,42 @@ fn c_text(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-fn pid_path(pid: i32) -> String {
+/// `responsible`: the file of the process that a service works for.
+fn identity(
+    comm: &str,
+    file: &[u8],
+    args: &[String],
+    responsible: Option<&[u8]>,
+    home: &str,
+    user: Arc<str>,
+    ppid: i32,
+) -> Identity {
+    let path = String::from_utf8_lossy(file);
+    let (group, name, detail) = describe(&Raw {
+        comm,
+        path: &path,
+        args,
+        responsible: responsible.map(String::from_utf8_lossy).as_deref(),
+        program: None,
+        home,
+    });
+    Identity {
+        group: group.into(),
+        name: name.into(),
+        detail: detail.into(),
+        path: clean(&path),
+        place: place(file, responsible),
+        user,
+        ppid,
+    }
+}
+
+/// Empty if the file is gone, among other reasons.
+fn pid_path(pid: i32) -> Vec<u8> {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer has the size we pass.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
+    buf[..n.max(0) as usize].to_vec()
 }
 
 /// Reads a fixed-size sysctl; `None` if it is missing or has another size.
@@ -933,6 +958,19 @@ mod tests {
         child.wait().unwrap();
         let want = ["", "sys::tests::waits", "--exact", "--ignored"];
         assert_eq!(args, want);
+    }
+
+    #[test]
+    fn a_service_has_the_name_and_the_place_of_its_app() {
+        let web = b"/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+        let app = b"/Applications/Mail.app/Contents/MacOS/Mail";
+        let who = |responsible| {
+            let id = identity("GPU", web, &[], responsible, "/Users/me", "me".into(), 1);
+            (id.group.to_string(), id.place)
+        };
+        let (group, place) = who(Some(app));
+        assert_eq!((&*group, &*place), ("Mail", &b"/Applications/Mail.app"[..]));
+        assert_eq!(who(None).1, web);
     }
 
     #[test]

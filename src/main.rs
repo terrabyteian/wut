@@ -7,6 +7,7 @@ mod format;
 mod heat;
 mod identity;
 mod model;
+mod origin;
 mod screen;
 mod sys;
 mod ui;

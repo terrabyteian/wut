@@ -12,6 +12,7 @@ use crate::heat::{Heat, Part};
 use crate::model::{group, Group, PerFigure, Proc, View};
 
 use crate::identity::clean;
+use crate::origin::{self, Mix};
 use crate::sys::{Host, ProcKey};
 
 /// Values move with every sample, rows only this often: a table that
@@ -139,6 +140,8 @@ pub struct Row {
     /// Shown underneath its opened group.
     pub child: bool,
     pub open: bool,
+    /// It stands for programs in different places.
+    pub mixed: bool,
     pub cpu: Option<f64>,
     pub estimated: bool,
     pub gpu: Option<f64>,
@@ -149,7 +152,10 @@ pub struct Row {
     pub partial: PerFigure,
     /// Only when the row is a single process.
     pub pid: Option<i32>,
+    /// Of its busiest process.
     pub user: Arc<str>,
+    /// How many there are.
+    pub users: usize,
     pub detail: Detail,
 }
 
@@ -175,6 +181,8 @@ impl std::fmt::Display for Detail {
 pub struct Confirm {
     pub name: Arc<str>,
     pub targets: Vec<ProcKey>,
+    /// What the targets are, if not all the same.
+    pub mix: Option<Mix>,
     /// It is in the frame that is being drawn. Set by the draw pass.
     pub painted: bool,
     /// Since when it has been on the terminal, if it is.
@@ -501,7 +509,7 @@ impl App {
             return;
         };
         let me = std::process::id() as i32;
-        let targets: Vec<ProcKey> = self
+        let targets: Vec<&Proc> = self
             .view
             .procs
             .iter()
@@ -511,14 +519,17 @@ impl App {
                 RowKey::Proc(k) => p.key == *k,
                 RowKey::Group(name) => p.identity.group == *name && self.matches(p),
             })
-            .map(|p| p.key)
             .collect();
         if targets.is_empty() {
             self.say(format!("{} cannot be stopped from here", row.name));
         } else {
+            let mut all = self.view.procs.iter();
+            let my_name = all.find(|p| p.key.pid == me);
+            let my_name = my_name.map_or("", |p| &*p.identity.user);
             self.confirm = Some(Confirm {
                 name: row.name.clone(),
-                targets,
+                mix: origin::mix(&targets, my_name),
+                targets: targets.iter().map(|p| p.key).collect(),
                 painted: false,
                 seen: None,
             });
@@ -725,6 +736,7 @@ fn proc_row(p: &Proc, child: bool) -> Row {
         count: 1,
         child,
         open: false,
+        mixed: false,
         cpu: p.cpu,
         estimated: p.estimated,
         gpu: p.gpu,
@@ -734,6 +746,7 @@ fn proc_row(p: &Proc, child: bool) -> Row {
         partial: PerFigure::default(),
         pid: (!p.estimated).then_some(p.key.pid),
         user: p.identity.user.clone(),
+        users: 1,
         detail: detail(p),
     }
 }
@@ -750,6 +763,9 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
     let count = g.alive;
     let mut members = g.members.iter().map(|&i| &procs[i as usize]);
     let estimated = members.clone().any(|p| p.estimated);
+    let alive = members.clone().filter(|p| !p.exited);
+    let users = origin::users(alive.clone());
+    let mixed = origin::is_mixed(alive);
     let busiest = members.find(|p| !p.exited);
     let single = busiest.filter(|_| count == 1);
     let detail = match (single, busiest) {
@@ -773,6 +789,7 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
         count,
         child: false,
         open: open && count > 0,
+        mixed,
         cpu: g.cpu,
         estimated,
         gpu: g.gpu,
@@ -782,6 +799,7 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
         partial: g.partial,
         pid: single.filter(|p| !p.estimated).map(|p| p.key.pid),
         user: busiest.map_or_else(Arc::default, |p| p.identity.user.clone()),
+        users,
         detail,
     }
 }
@@ -790,6 +808,7 @@ fn group_row(g: &Group, procs: &[Proc], open: bool) -> Row {
 pub mod tests {
     use super::*;
     use crate::identity::Identity;
+    use crate::origin::tests::at;
     use crate::sys::Cluster;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -927,6 +946,70 @@ pub mod tests {
         };
         assert_eq!((targets[0].pid, targets.len(), force), (11, 1, false));
         assert!(a.confirm.is_none());
+    }
+
+    #[test]
+    fn the_question_names_what_is_stopped_and_nobody_else() {
+        let all = vec![
+            at(10, "me", "/a/app"),
+            at(11, "me", "/b/app"),
+            at(12, "root", "/c/app"),
+        ];
+        let ask = |filter: &str| {
+            let mut a = app(all.clone());
+            a.filter = filter.into();
+            a.refresh();
+            press(&mut a, KeyCode::Down);
+            let row = (a.rows[0].mixed, a.rows[0].users);
+            press(&mut a, KeyCode::Char('x'));
+            // What comes after the key changes nothing about the question.
+            a.update(View::of(vec![at(13, "eve", "/d/app")]), Instant::now());
+            let c = a.confirm.unwrap();
+            let mix = c.mix.map(|m| (m.users, m.places, m.origins.len()));
+            (row, c.targets.len(), mix)
+        };
+        assert_eq!(ask(""), ((true, 2), 3, Some((2, 3, 3))));
+        // The filter leaves two of one user, or one alone.
+        assert_eq!(ask("me"), ((true, 1), 2, Some((1, 2, 2))));
+        assert_eq!(ask("root"), ((false, 1), 1, None));
+    }
+
+    #[test]
+    fn ones_own_are_named_first() {
+        let myself = std::process::id() as i32;
+        let mut a = app(vec![
+            at(10, "adam", "/a"),
+            at(11, "adam", "/a"),
+            at(12, "zoe", "/a"),
+            Proc {
+                key: ProcKey {
+                    pid: myself,
+                    start_us: 1,
+                },
+                ..at(0, "zoe", "/a")
+            },
+        ]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Char('x'));
+        let c = a.confirm.unwrap();
+        assert_eq!(c.targets.len(), 3); // not wut itself
+        assert_eq!(&*c.mix.unwrap().origins[0].user, "zoe");
+    }
+
+    #[test]
+    fn a_process_that_has_exited_mixes_nothing() {
+        let look = |exited| {
+            let mut procs = vec![
+                at(10, "me", "/a/app"),
+                at(11, "me", "/a/app"),
+                at(12, "root", "/b/app"),
+            ];
+            procs[2].exited = exited;
+            let row = app(procs).rows.remove(0);
+            (row.mixed, row.users)
+        };
+        assert_eq!(look(false), (true, 2));
+        assert_eq!(look(true), (false, 1));
     }
 
     #[test]

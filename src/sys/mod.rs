@@ -289,7 +289,7 @@ pub struct Fan {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -303,12 +303,24 @@ mod tests {
         std::thread::sleep(Duration::from_secs(10));
     }
 
+    /// A file of its own: macOS gives one with several names the name that was looked up
+    /// last, whoever did that. And made by another process, as Linux starts no program
+    /// that is open for writing, which a child of another test could have inherited.
+    pub fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+        assert!(Command::new("cp")
+            .args([from, to])
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[test]
     fn a_path_cannot_carry_escape_sequences_to_the_screen() {
-        let me = std::env::current_exe().unwrap();
-        let name = format!("ev\x1b]0;x\x07il-{}", std::process::id());
+        use std::os::unix::ffi::OsStrExt;
+        let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let name = format!("ev\x1b]0;x\x07il\u{200e}-{}", std::process::id());
         let evil = me.with_file_name(name);
-        std::fs::hard_link(&me, &evil).unwrap();
+        copy_program(&me, &evil);
         let mut child = Command::new(&evil)
             .args(["sys::tests::waits", "--exact", "--ignored"])
             .stdout(Stdio::null())
@@ -324,6 +336,29 @@ mod tests {
         assert!(id.path.contains("ev]0;xil-"), "{:?}", id.path);
         for text in [&*id.path, &id.group, &id.name, &id.detail] {
             assert!(!text.contains(char::is_control), "{text:?}");
+        }
+        // Not for the screen: it tells this file from one that is named what is left.
+        assert_eq!(id.place, evil.as_os_str().as_bytes());
+    }
+
+    /// Also of a program that calls itself something else.
+    #[test]
+    fn a_program_has_the_place_that_it_is_in() {
+        use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+        let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let mut child = Command::new(&me)
+            .arg0("/usr/bin/other")
+            .args(["sys::tests::waits", "--exact", "--ignored"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let s = Collector::new().unwrap().sample().unwrap();
+        let pids = [child.id() as i32, std::process::id() as i32];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        for pid in pids {
+            let p = s.procs.iter().find(|p| p.key.pid == pid).unwrap();
+            assert_eq!(p.identity.place, me.as_os_str().as_bytes());
         }
     }
 
