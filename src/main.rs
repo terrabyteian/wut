@@ -7,9 +7,12 @@ mod format;
 mod heat;
 mod identity;
 mod model;
+mod monitor;
 mod origin;
 mod screen;
+mod settings;
 mod sys;
+mod theme;
 mod ui;
 
 use std::io::{stdout, IsTerminal, Write};
@@ -21,11 +24,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use crossterm::event::{Event, KeyEventKind};
 
-use app::{Action, App, Pane};
+use app::{Action, App, Pace, Pane};
 use args::Request;
 use model::{Model, View};
 use screen::Screen;
-use sys::{Collector, Sample, Sensors, Thermometer};
+use settings::Look;
+use sys::{Audience, Collector, Sample, Sensors, Thermometer, Wants};
 
 enum Msg {
     /// While the last field lives, there is no next one: see `Samples`.
@@ -37,6 +41,8 @@ enum Msg {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// How long it can take to notice that wut has been asked to end.
+const LOOK_UP_EVERY: Duration = Duration::from_millis(500);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -45,7 +51,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 fn main() -> Result<()> {
     let args = std::env::args_os().skip(1);
-    let mut cli = match args::parse(args.map(|a| a.to_string_lossy().into_owned())) {
+    let cli = match args::parse(args.map(|a| a.to_string_lossy().into_owned())) {
         Ok(Request::Run(args)) => args,
         Ok(Request::Help) => {
             let _ = write!(stdout(), "{}", args::HELP);
@@ -63,10 +69,6 @@ fn main() -> Result<()> {
     if !cli.once && !stdout().is_terminal() {
         bail!("wut needs a terminal; use --once for plain output");
     }
-    if cli.once {
-        // Rates take two samples, and there are three seconds.
-        cli.interval = cli.interval.min(1000);
-    }
     if !cli.once {
         screen::take_alarms(false); // nor will the threads that are started from here on
     }
@@ -74,13 +76,31 @@ fn main() -> Result<()> {
     let mut collector = Collector::new()?;
     let host = collector.host();
     let model = Model::new(host.sees_everything);
-    let measure = move || Ok((collector.sample()?, sys::own_cpu_ns()));
-    let wake = collect(measure, cli.interval, tx.clone());
-    let seen = feel(tx.clone(), cli.temperatures || cli.once);
-
+    let measure = move |wants| {
+        collector.want(wants);
+        Ok((collector.sample()?, sys::own_cpu_ns()))
+    };
     if cli.once {
+        let pace = Pace {
+            // Rates take two samples, and there are three seconds.
+            ms: cli.interval.unwrap_or(app::INTERVAL_MS).min(1000),
+            wants: Wants::default(),
+        };
+        let _wake = collect(measure, pace, tx.clone());
+        let _seen = feel(tx, Audience::Everything);
         return once(&rx, model);
     }
+    let mut app = App::new(host, cli.interval.unwrap_or(app::INTERVAL_MS));
+    app.monitor.take_on(Look::read(), cli.interval);
+    app.pane = if cli.temperatures {
+        Pane::Heat
+    } else if cli.apps || !screen::size().is_ok_and(|s| app.monitor.fits(s)) {
+        Pane::Usage
+    } else {
+        Pane::Monitor
+    };
+    let wake = collect(measure, app.pace(), tx.clone());
+    let seen = feel(tx.clone(), app.audience());
     for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         // SAFETY: the handler stores to an atomic, and `end_soon` is made for handlers.
         unsafe {
@@ -104,10 +124,6 @@ fn main() -> Result<()> {
     });
     screen::take_alarms(true);
     let mut screen = Screen::open()?;
-    let mut app = App::new(host, cli.interval);
-    if cli.temperatures {
-        app.pane = Pane::Heat;
-    }
     let result = run(&mut screen, app, model, &rx, &wake, &seen);
     drop(screen); // gives the terminal back
     match result {
@@ -119,8 +135,8 @@ fn main() -> Result<()> {
 
 /// What keeps the collector from sleeping until the next sample is due.
 enum Wake {
-    /// A new interval, in milliseconds.
-    Pace(u64),
+    /// Another pace from here on, beginning with a sample right now.
+    Pace(Pace),
     /// The sample that was in the way is gone.
     Taken,
 }
@@ -178,10 +194,10 @@ impl Samples {
 
 /// Samples on its own thread, so that drawing does not delay a measurement. Only when a
 /// frame takes longer than the interval, there is one measurement to a frame.
-/// Send a new interval through the returned channel to change pace.
+/// Say through the returned channel when the pace changes.
 fn collect(
-    mut measure: impl FnMut() -> Result<(Sample, u64)> + Send + 'static,
-    mut interval: u64,
+    mut measure: impl FnMut(Wants) -> Result<(Sample, u64)> + Send + 'static,
+    mut pace: Pace,
     tx: Sender<Msg>,
 ) -> Sender<Wake> {
     let (wake, woken) = mpsc::channel();
@@ -193,18 +209,21 @@ fn collect(
     std::thread::spawn(move || {
         let mut next = Instant::now();
         // There are no rates before the second sample, so that one comes soon.
-        let mut wait = interval.min(250);
+        let mut wait = pace.ms.min(250);
         loop {
-            if !samples.next(&mut measure) {
+            if !samples.next(|| measure(pace.wants)) {
                 return;
             }
             next += Duration::from_millis(wait);
-            wait = interval;
+            wait = pace.ms;
             // After a stall (or sleep), carry on from now instead of catching up.
             next = next.max(Instant::now());
             match woken.recv_timeout(next - Instant::now().min(next)) {
-                Ok(Wake::Pace(ms)) => {
-                    (interval, wait) = (ms, ms);
+                Ok(Wake::Pace(new)) => {
+                    // What nobody has asked for until now takes two readings as well.
+                    let more = new.wants != pace.wants;
+                    wait = new.ms.min(if more { 250 } else { u64::MAX });
+                    pace = new;
                     next = Instant::now();
                 }
                 Ok(Wake::Taken) => next = Instant::now(),
@@ -217,19 +236,18 @@ fn collect(
 }
 
 /// Reads the temperatures, also on a thread of its own: some sensors are slow.
-/// Say through the returned channel whether anybody is looking at them.
-fn feel(tx: Sender<Msg>, mut seen: bool) -> Sender<bool> {
+/// Say through the returned channel who is looking at them.
+fn feel(tx: Sender<Msg>, mut audience: Audience) -> Sender<Audience> {
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let mut thermometer = Thermometer::new();
-        while tx.send(Msg::Sensors(thermometer.read(seen))).is_ok() {
-            let wait = if seen {
-                heat::EVERY
-            } else {
-                heat::UNSEEN_EVERY
+        while tx.send(Msg::Sensors(thermometer.read(audience))).is_ok() {
+            let wait = match audience {
+                Audience::Nobody => heat::UNSEEN_EVERY,
+                Audience::Main | Audience::Everything => heat::EVERY,
             };
             match told.recv_timeout(wait) {
-                Ok(now) => seen = now,
+                Ok(now) => audience = now,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -239,8 +257,18 @@ fn feel(tx: Sender<Msg>, mut seen: bool) -> Sender<bool> {
 }
 
 fn draw(screen: &mut Screen, app: &mut App) -> Result<()> {
+    screen.take_mouse(app.takes_mouse())?;
     screen.draw(|f| ui::draw(f, app))?;
     app.drawn(Instant::now());
+    Ok(())
+}
+
+/// Draws the clock again where it is, which costs next to nothing.
+fn draw_clock(screen: &mut Screen, app: &mut App) -> Result<()> {
+    match app.monitor.clock_area() {
+        Some(area) => screen.redraw(area, |f| monitor::draw_clock(f, &app.monitor))?,
+        None => draw(screen, app)?,
+    }
     Ok(())
 }
 
@@ -249,6 +277,7 @@ fn draw(screen: &mut Screen, app: &mut App) -> Result<()> {
 fn input(app: &mut App, event: Event, read: Instant) -> Option<Action> {
     match event {
         Event::Key(k) if k.kind != KeyEventKind::Release => return Some(app.key(k, read)),
+        Event::Mouse(m) => return app.mouse(m, read),
         Event::Paste(text) => app.paste(&text),
         Event::Resize(..) => {}
         _ => return None,
@@ -262,15 +291,18 @@ fn run(
     mut model: Model,
     rx: &mpsc::Receiver<Msg>,
     wake: &Sender<Wake>,
-    seen: &Sender<bool>,
+    seen: &Sender<Audience>,
 ) -> Result<()> {
+    let (mut pace, mut audience) = (app.pace(), app.audience());
     draw(screen, &mut app)?;
     while !STOP.load(Ordering::Relaxed) {
-        let mut next = match rx.recv_timeout(Duration::from_millis(200)) {
+        let clock = app.clock_due().unwrap_or(LOOK_UP_EVERY);
+        let mut next = match rx.recv_timeout(clock.min(LOOK_UP_EVERY)) {
             Ok(m) => Some(m),
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => bail!("measuring stopped unexpectedly"),
         };
+        let clock_moved = app.clock_moved();
         let mut redraw = false;
         // Handle everything that is waiting, then draw once.
         while let Some(msg) = next {
@@ -284,18 +316,12 @@ fn run(
                 Msg::Sensors(s) => model.sensors(s), // drawn with the next sample
                 Msg::Failed(e) => bail!(e),
                 Msg::Input(event, read) => {
-                    let pane = app.pane;
                     let action = input(&mut app, event, read);
-                    if app.pane != pane {
-                        let _ = seen.send(app.pane == Pane::Heat);
-                    }
                     redraw |= action.is_some();
                     match action.unwrap_or(Action::None) {
-                        Action::None => {}
+                        // The app has gone there by itself.
+                        Action::None | Action::Show(_) => {}
                         Action::Quit => return Ok(()),
-                        Action::Interval(ms) => {
-                            let _ = wake.send(Wake::Pace(ms));
-                        }
                         Action::Signal {
                             name,
                             targets,
@@ -304,6 +330,12 @@ fn run(
                             let note = stop(&name, &targets, force, sys::signal);
                             app.say(note);
                         }
+                        Action::Send { target, signal } => {
+                            app.monitor.failed(sys::signal(target, signal).err());
+                        }
+                        Action::Renice { target, nice } => {
+                            app.monitor.failed(sys::renice(target, nice).err());
+                        }
                         Action::ForgetExtremes => app.view.heat = model.forget_extremes(),
                         Action::Suspend => screen.suspend()?,
                     }
@@ -311,8 +343,18 @@ fn run(
             }
             next = rx.try_recv().ok();
         }
+        if app.pace() != pace {
+            pace = app.pace();
+            let _ = wake.send(Wake::Pace(pace));
+        }
+        if app.audience() != audience {
+            audience = app.audience();
+            let _ = seen.send(audience);
+        }
         if redraw {
             draw(screen, &mut app)?;
+        } else if clock_moved {
+            draw_clock(screen, &mut app)?;
         }
     }
     Ok(())
@@ -654,10 +696,14 @@ mod tests {
     #[test]
     fn a_fresh_sample_follows_when_a_late_one_is_taken() {
         let (tx, rx) = mpsc::channel();
-        let measure = || Ok((model::tests::sample(Instant::now(), 0, 0, vec![]), 0));
+        let measure = |_| Ok((model::tests::sample(Instant::now(), 0, 0, vec![]), 0));
         let second = Duration::from_secs(1);
         // The second sample is due after 250 ms, and any other in an hour.
-        let _wake = collect(measure, 3_600_000, tx);
+        let pace = Pace {
+            ms: 3_600_000,
+            wants: Wants::default(),
+        };
+        let _wake = collect(measure, pace, tx);
         let Ok(Msg::Sample(_, _, first)) = rx.recv_timeout(10 * second) else {
             panic!("no sample");
         };
@@ -670,6 +716,38 @@ mod tests {
         assert!(next.at >= taken);
         // And no more than that one: from here on it goes at the usual pace.
         drop(next);
+        assert!(rx.recv_timeout(second).is_err());
+    }
+
+    #[test]
+    fn another_pane_gets_what_it_shows_at_once() {
+        let (tx, rx) = mpsc::channel();
+        let measure = |wants: Wants| {
+            let mut s = model::tests::sample(Instant::now(), 0, 0, vec![]);
+            s.apps = wants.apps;
+            Ok((s, 0))
+        };
+        let pace = |apps| Pace {
+            ms: 3_600_000,
+            wants: Wants {
+                apps,
+                ..Wants::default()
+            },
+        };
+        let wake = collect(measure, pace(false), tx);
+        let second = Duration::from_secs(1);
+        let next = || match rx.recv_timeout(10 * second) {
+            Ok(Msg::Sample(s, ..)) => s.apps,
+            _ => panic!("no sample"),
+        };
+        assert_eq!([next(), next()], [false; 2]);
+        // Two again, or there would be no rates for an hour.
+        wake.send(Wake::Pace(pace(true))).unwrap();
+        assert_eq!([next(), next()], [true; 2]);
+        assert!(rx.recv_timeout(second).is_err());
+        // If only the interval changes, all is known that can be.
+        wake.send(Wake::Pace(pace(true))).unwrap();
+        assert!(next());
         assert!(rx.recv_timeout(second).is_err());
     }
 

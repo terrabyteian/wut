@@ -9,7 +9,7 @@
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
-use super::{Fan, Kind, Part, Sensors, Spot};
+use super::{Audience, Fan, Kind, Part, Sensors, Spot};
 
 const KERNEL_INDEX: u32 = 2; // the one method that takes an `Exchange`
 const READ: u8 = 5;
@@ -221,8 +221,8 @@ impl Thermometer {
         }
     }
 
-    /// `_seen`: whether anybody is looking. Here it makes no difference.
-    pub fn read(&mut self, _seen: bool) -> Sensors {
+    /// Who is looking makes no difference here: it is all quick to read.
+    pub fn read(&mut self, _audience: Audience) -> Sensors {
         let Some(smc) = &self.smc else {
             return Sensors {
                 missing: Some("This Mac has no sensors to read, as is usual for a virtual one."),
@@ -285,7 +285,7 @@ mod tests {
     /// CI runs on a virtual Mac, which must be a normal case and not an error.
     #[test]
     fn this_mac_has_plausible_sensors_or_says_that_it_has_none() {
-        let s = Thermometer::new().read(true);
+        let s = Thermometer::new().read(Audience::Everything);
         assert_eq!(s.parts.is_empty(), s.missing.is_some());
         for p in &s.parts {
             assert!(!p.sensors.is_empty());

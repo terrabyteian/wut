@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Fan, Gpu, Kind, Part, Spot};
+use super::{Card as Seen, CardDetails, Fan, Gpu, Kind, Part, Spot};
 use crate::identity::clean;
 
 type Device = *mut c_void;
@@ -18,9 +18,15 @@ type GetNumber = unsafe extern "C" fn(Device, *mut c_uint) -> Status;
 type GetOneOf = unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> Status;
 type GetUtilization = unsafe extern "C" fn(Device, *mut Utilization) -> Status;
 type GetProcesses = unsafe extern "C" fn(Device, *mut ProcessUse, *mut c_uint, u64) -> Status;
+/// Of an encoder or decoder: how busy it is, and how often that is measured.
+type GetCodec = unsafe extern "C" fn(Device, *mut c_uint, *mut c_uint) -> Status;
 type GetMemory = unsafe extern "C" fn(Device, *mut MemoryInfo) -> Status;
 
 const CORE: c_uint = 0; // NVML_TEMPERATURE_GPU
+const GRAPHICS: c_uint = 0; // NVML_CLOCK_GRAPHICS
+const MEMORY: c_uint = 2; // NVML_CLOCK_MEM
+const SENT: c_uint = 0; // NVML_PCIE_UTIL_TX_BYTES
+const RECEIVED: c_uint = 1; // NVML_PCIE_UTIL_RX_BYTES
 const SLOWS_DOWN_AT: c_uint = 1; // NVML_TEMPERATURE_THRESHOLD_SLOWDOWN
 const NOT_FOUND: Status = 6; // no process used it lately
 const BUFFER_TOO_SMALL: Status = 7;
@@ -111,6 +117,16 @@ pub struct Nvml {
     temperature: GetOneOf,
     power: GetNumber,
     fan: GetNumber,
+    details: Details,
+}
+
+/// What not every driver has a function for, and not every card an answer to.
+struct Details {
+    clock: Option<GetOneOf>,
+    state: Option<GetNumber>,
+    encoder: Option<GetCodec>,
+    decoder: Option<GetCodec>,
+    traffic: Option<GetOneOf>,
 }
 
 // SAFETY: nvml.h promises that every function may be called from any thread, and a
@@ -122,13 +138,14 @@ struct Card {
     name: Arc<str>,
     fan: Arc<str>,
     limit: Option<f64>,
+    watts_limit: Option<f64>,
     clients: Clients,
 }
 
-/// A number that a function writes, if it says that it did.
-fn ask(call: impl FnOnce(*mut c_uint) -> Status) -> Option<f64> {
+/// A number that a function writes, if it says that it did. There can be no such function.
+fn ask<S: Into<Option<Status>>>(call: impl FnOnce(*mut c_uint) -> S) -> Option<f64> {
     let mut value = 0;
-    (call(&mut value) == 0).then(|| f64::from(value))
+    (call(&mut value).into() == Some(0)).then(|| f64::from(value))
 }
 
 /// Asking a laptop's sleeping card how it is would wake it, and keep it awake.
@@ -191,7 +208,21 @@ impl Nvml {
                 temperature: transmute::<*mut c_void, GetOneOf>(find(c"nvmlDeviceGetTemperature")?),
                 power: transmute::<*mut c_void, GetNumber>(find(c"nvmlDeviceGetPowerUsage")?),
                 fan: transmute::<*mut c_void, GetNumber>(find(c"nvmlDeviceGetFanSpeed")?),
+                details: Details {
+                    clock: find(c"nvmlDeviceGetClockInfo")
+                        .map(|f| transmute::<*mut c_void, GetOneOf>(f)),
+                    state: find(c"nvmlDeviceGetPerformanceState")
+                        .map(|f| transmute::<*mut c_void, GetNumber>(f)),
+                    encoder: find(c"nvmlDeviceGetEncoderUtilization")
+                        .map(|f| transmute::<*mut c_void, GetCodec>(f)),
+                    decoder: find(c"nvmlDeviceGetDecoderUtilization")
+                        .map(|f| transmute::<*mut c_void, GetCodec>(f)),
+                    traffic: find(c"nvmlDeviceGetPcieThroughput")
+                        .map(|f| transmute::<*mut c_void, GetOneOf>(f)),
+                },
             };
+            let allowed = find(c"nvmlDeviceGetPowerManagementLimit")
+                .map(|f| transmute::<*mut c_void, GetNumber>(f));
             if init() != 0 {
                 return None;
             }
@@ -220,6 +251,9 @@ impl Nvml {
                     },
                     name: name.into(),
                     limit: ask(|n| threshold(device, SLOWS_DOWN_AT, n)).filter(|l| *l > 0.0),
+                    watts_limit: allowed
+                        .and_then(|f| ask(|n| f(device, n)))
+                        .map(|mw| mw / 1000.0),
                     clients: Clients::default(),
                 });
             }
@@ -261,9 +295,52 @@ impl Nvml {
         told
     }
 
-    /// How busy the first card is.
-    pub fn gpu(&self) -> Option<Gpu> {
-        let device = self.cards.first()?.device;
+    /// Every card. `first` is what `gpu` has said about the first one.
+    pub fn cards(&self, first: Option<Gpu>, in_detail: bool) -> Vec<Seen> {
+        let one = |(i, c): (usize, &Card)| Seen {
+            name: c.name.clone(),
+            gpu: if i == 0 { first } else { self.gpu(i) },
+            watts_limit: c.watts_limit,
+            more: match in_detail {
+                true => self.details(c.device),
+                false => CardDetails::default(),
+            },
+        };
+        self.cards.iter().enumerate().map(one).collect()
+    }
+
+    fn details(&self, device: Device) -> CardDetails {
+        let d = &self.details;
+        // SAFETY: here and below, a device the library gave us; it writes one number, or
+        // two in the case of a codec.
+        let one_of = |f: Option<GetOneOf>, which| ask(|n| unsafe { Some((f?)(device, which, n)) });
+        let codec = |f: Option<GetCodec>| {
+            let mut period = 0;
+            Some(ask(|n| unsafe { Some((f?)(device, n, &mut period)) })? / 100.0)
+        };
+        let mut busy = Utilization::default();
+        // SAFETY: as above, and a struct of the declared layout.
+        let known = unsafe { (self.utilization)(device, &mut busy) == 0 };
+        // In KB per second. The card counts for 20 ms before it answers.
+        let traffic = |which| Some(one_of(d.traffic, which)? * 1024.0);
+        CardDetails {
+            clock: one_of(d.clock, GRAPHICS),
+            memory_clock: one_of(d.clock, MEMORY),
+            // SAFETY: as above. 32 is "unknown".
+            performance_state: ask(|n| unsafe { Some((d.state?)(device, n)) })
+                .filter(|s| *s < 16.0)
+                .map(|s| s as u32),
+            encoder: codec(d.encoder),
+            decoder: codec(d.decoder),
+            memory_busy: known.then(|| f64::from(busy.memory) / 100.0),
+            received: traffic(RECEIVED),
+            sent: traffic(SENT),
+        }
+    }
+
+    /// How busy a card is.
+    pub fn gpu(&self, which: usize) -> Option<Gpu> {
+        let device = self.cards.get(which)?.device;
         let (mut busy, mut memory) = (Utilization::default(), MemoryInfo::default());
         // SAFETY: a device the library gave us, and structs of the declared layout.
         let known = unsafe {

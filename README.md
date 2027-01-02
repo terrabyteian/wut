@@ -1,9 +1,9 @@
 # wut
 
-**What is my machine doing, and who is responsible?** One screen, readable at a
-glance, no tabs. For macOS on Apple Silicon, and Linux on x86_64 and arm64.
-
-![wut on a small server: a build and a video encode start and the top line names them, nginx is opened to show its processes, and ffmpeg is stopped after a question](docs/demo.gif)
+**What is my machine doing, and who is responsible?** The view of
+[btop](https://github.com/aristocratos/btop), with its keys, themes and settings, at a
+lower cost. One key further, the same in words: one row per app, and who is to blame.
+For macOS on Apple Silicon, and Linux on x86_64 and arm64.
 
 Docs: <https://terrabyteian.github.io/wut/>
 
@@ -26,13 +26,61 @@ The Linux binaries need glibc, so on Alpine build from source.
 ## Use
 
 ```sh
-wut                        # live, 4 refreshes per second
-wut --interval 100         # faster
+wut                        # processor, memory, disks, network and processes
+wut -a                     # start with apps
 wut -t                     # start with temperatures
+wut --interval 500         # two refreshes per second, in every view
 wut --once                 # one plain-text report, for scripts
 ```
 
-## Reading it
+`tab` goes from one view to the next. Where the window is too small for the first one,
+wut starts with apps.
+
+## The view of btop
+
+It looks and works like btop 1.4: the same panels in the same places, the same graphs, and
+the same keys and places to click. `?` lists the keys. The code is wut's own, the design is
+btop's, by Jakob P. Liljenberg (aristocratos) and contributors.
+
+Whoever has set up btop gets the same here. wut reads `~/.config/btop/btop.conf` and the
+themes there, or those that came with btop, and never writes them: what you change with keys
+lasts until wut ends. `ctrl-r` reads them again, and a changed theme is noticed without
+it. Without btop's settings it is btop's default look, at one refresh per second.
+
+| Key | |
+| --- | --- |
+| `1` `2` `3` `4`, `5` to `0` | show or hide CPU, memory, network, processes, graphics cards |
+| `p` | next preset |
+| `↑` `↓`, `enter` | select a process; all about it |
+| `←` `→`, `r` | order by another column; the other way round |
+| `f` | filter; with `!` in front it is a regular expression |
+| `e` | as a tree |
+| `t` `k` `s` `N` | end, kill, send any signal, change priority, each after a question |
+| `i` `d` | how busy the disks are; no disks |
+| `b` `n` | another network interface |
+| `+` `-` | 100 ms more or less between refreshes |
+| `tab` | apps, then temperatures, and back |
+| `m` `?` `q` | menu, help, quit |
+
+With `vim_keys` set, `h` `j` `k` `l` move, and help and kill are `H` and `K`. The mouse
+belongs to wut in this view; most terminals select text while shift is held.
+
+Different from btop:
+
+- There is no editor for settings. Change them in btop, or in its file.
+- What is not known is `–` and not 0.
+- Disks show bytes per second. In btop it is bytes per refresh.
+- A core has the temperature of its own sensor, or none. btop hands out the sensors in
+  order, which is not the same where some cores share one.
+- Not there yet: the battery, details of ZFS, and frequencies other than the first core's.
+- Linux: the load of an Intel graphics card and what the CPU draws are only told to programs
+  with privileges. btop is often installed with some, wut asks for none.
+
+## Apps
+
+`wut -a`, or `tab` from the view of btop: who is responsible, in words.
+
+![wut on a small server: a build and a video encode start and the top line names them, nginx is opened to show its processes, and ffmpeg is stopped after a question](docs/demo.gif)
 
 - The top line is the answer in words: what is under strain, and because of whom.
 - One row per *app*. Chrome's forty helpers are one row; `enter` opens it.
@@ -60,6 +108,7 @@ wut --once                 # one plain-text report, for scripts
 | `c` `g` `m` `d` | rank by CPU, GPU, memory, disk |
 | `a` | one row per app, or per process |
 | `t` | temperatures, and back |
+| `tab` | the next view |
 | `space` | pause |
 | `+` `-` | refresh faster, slower |
 | `?` | help |
@@ -75,7 +124,7 @@ or four seconds, without waiting any longer.
 
 ## Temperatures
 
-`t` swaps the list of apps for a list of parts: CPU, graphics card, drives,
+In the list of apps, `t` swaps it for a list of parts: CPU, graphics card, drives,
 battery and whatever else the machine reports. Each has its temperature now, the
 lowest and highest since wut started, its limit, what it draws, and the last four
 minutes as a graph. That is the sensor closest to its own limit, or where none has a
@@ -148,12 +197,16 @@ with the `i915` driver (not yet `xe`), and on a Raspberry Pi.
 
 ## Cost
 
-About 2% of one core at 4 refreshes per second and 1% at one, everything
+In the view of btop, 0.14% of one core at a refresh every two seconds. btop itself takes
+0.24% for the same on the same screen: Linux, an i9-14900K, 720 processes, 160×45.
+
+With apps, about 2% of one core at 4 refreshes per second and 1% at one, everything
 included, with a thousand processes on an M5 Pro under macOS. `top` takes 8% at one per
 second. The title line shows what wut is using right now.
 
 Idle processes are read twice a second, or up to four times when something is using CPU
-time that the ones being watched do not explain.
+time that the ones being watched do not explain. In the view of btop
+on Linux, where refreshes are further apart, it is at least at every other one.
 
 On Linux, how much memory forked processes share is read on a thread of its own. That takes
 up to 1% of a core for each app that forks and is at work, or for each such group in it, so

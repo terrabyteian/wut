@@ -13,7 +13,7 @@ use super::quiet::{Quiet, Reading};
 use super::unix::{load, user_name};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
-use crate::identity::{clean, describe, place, Raw};
+use crate::identity::{clean, command, describe, place, Raw};
 
 /// `sizeof(struct kinfo_proc)` and the offsets we read, checked against the
 /// SDK headers with `offsetof`. libc does not define this struct for macOS.
@@ -88,6 +88,8 @@ struct Known {
     /// refuse.
     refused: bool,
     usage: Option<Reading<Usage>>,
+    /// As of when its usage was read.
+    facts: Facts,
     /// The UUID of its executable, which comes with its usage.
     image: Option<u128>,
     coalition: Option<u64>,
@@ -106,6 +108,7 @@ impl Known {
             confirmed: false,
             refused: false,
             usage: None,
+            facts: Facts::default(),
             image: None,
             seen: 0,
             coalition: coalitions.of(entry.key.pid),
@@ -141,6 +144,8 @@ pub struct Collector {
     buf: Vec<u8>,
     args_buf: Vec<u8>,
     net: NetCounters,
+    wants: Wants,
+    links: Links,
 }
 
 impl Collector {
@@ -191,7 +196,15 @@ impl Collector {
             buf: Vec::new(),
             args_buf: vec![0; sysctl_u64(c"kern.argmax").unwrap_or(1 << 20) as usize],
             net: NetCounters::default(),
+            wants: Wants::default(),
+            links: Links::default(),
         })
+    }
+
+    /// From the next sample on. What each app uses costs next to nothing here, so that
+    /// is always found out.
+    pub fn want(&mut self, wants: Wants) {
+        self.wants = wants;
     }
 
     pub fn host(&self) -> Host {
@@ -202,6 +215,7 @@ impl Collector {
         Host {
             chip: sysctl_text(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into()),
             clusters: clusters(),
+            core_ids: Vec::new(), // which sensor belongs to which core is not known
             boot,
             is_root: unix::is_root(),
             sees_everything: true,
@@ -217,6 +231,13 @@ impl Collector {
         let at = Instant::now();
         let cores = self.cores()?;
         let procs = self.procs(&cores)?;
+        let gpu = self.registry.gpu();
+        let machine = self.wants.machine.then(|| Machine {
+            clock: None,
+            mounts: mounts(),
+            links: self.links.read(at),
+            cards: gpu.iter().map(card).collect(),
+        });
 
         Ok(Sample {
             at,
@@ -226,7 +247,9 @@ impl Collector {
             load: load(),
             disk: self.registry.disk(),
             net: self.net.read(),
-            gpu: self.registry.gpu(),
+            gpu,
+            machine,
+            apps: true,
             gpu_ns: self.tells_gpu_use.then_some(self.gpu_ns),
             space: space(),
         })
@@ -281,7 +304,8 @@ impl Collector {
     fn procs(&mut self, cores: &[Ticks]) -> Result<Vec<RawProc>> {
         let now = self.clock.now();
         let mut quiet = self.quiet;
-        quiet.begin(now, cores.iter().map(|c| c.busy).sum::<u64>() * TICK);
+        let busy: u64 = cores.iter().map(|c| c.busy).sum();
+        quiet.begin(now, busy * TICK, false);
         self.find_processes(now)?;
         if self.tells_gpu_use {
             let known = &mut self.known;
@@ -313,6 +337,9 @@ impl Collector {
             }
             (known.image, known.refused) = (image, refused);
             let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
+            if fresh && self.wants.machine {
+                known.facts = facts(key.pid);
+            }
             self.unsettled |= !known.confirmed;
             if let Some(id) = known.coalition {
                 services.add(out.len(), id, refused, fresh);
@@ -326,6 +353,7 @@ impl Collector {
                 service_disk: None,
                 gpu_ns: self.tells_gpu_use.then_some(known.gpu_ns),
                 footing: Footing::Sure,
+                facts: known.facts,
             });
         }
         self.known = all;
@@ -517,6 +545,9 @@ fn split(
         wired: bytes(vm.wire_count),
         compressed: bytes(vm.compressor_page_count),
         swap_used: swap.map_or(0, |s| s.xsu_used),
+        swap_total: swap.map_or(0, |s| s.xsu_total),
+        free: bytes(vm.free_count),
+        cached: bytes(vm.external_page_count),
         pressure: match level {
             Some(4) => Pressure::Critical,
             Some(2) => Pressure::Warning,
@@ -692,6 +723,8 @@ fn identity(
         group: group.into(),
         name: name.into(),
         detail: detail.into(),
+        comm: clean(comm).into(),
+        command: command(args).into(),
         path: clean(&path),
         place: place(file, responsible),
         user,
@@ -769,6 +802,134 @@ fn clusters() -> Vec<Cluster> {
             Cluster { name, cores }
         })
         .collect()
+}
+
+fn card(gpu: &Gpu) -> Card {
+    Card {
+        name: "GPU".into(),
+        gpu: Some(*gpu),
+        ..Card::default()
+    }
+}
+
+/// Nothing if the process is somebody else's.
+fn facts(pid: i32) -> Facts {
+    // SAFETY: zeroed is valid for this struct of integers, and its size is passed along.
+    let info = unsafe {
+        let mut info: libc::proc_taskallinfo = std::mem::zeroed();
+        let size = size_of::<libc::proc_taskallinfo>() as c_int;
+        let to = (&raw mut info).cast();
+        let n = libc::proc_pidinfo(pid, libc::PROC_PIDTASKALLINFO, 0, to, size);
+        (n == size).then_some(info)
+    };
+    let Some(info) = info else {
+        return Facts::default();
+    };
+    Facts {
+        // From <sys/proc.h>.
+        state: match info.pbsd.pbi_status {
+            1 => Some('I'),
+            2 => Some('R'),
+            3 => Some('S'),
+            4 => Some('T'),
+            5 => Some('Z'),
+            _ => None,
+        },
+        threads: Some(info.ptinfo.pti_threadnum as u32),
+        nice: Some(info.pbsd.pbi_nice),
+        resident: Some(info.ptinfo.pti_resident_size),
+    }
+}
+
+/// What a process has read and written since it was started.
+pub fn flow_of(key: ProcKey) -> Option<Flow> {
+    // SAFETY: the buffer is the struct the V2 flavor fills in.
+    let r = unsafe {
+        let mut r: libc::rusage_info_v2 = std::mem::zeroed();
+        let to = (&raw mut r).cast();
+        (libc::proc_pid_rusage(key.pid, libc::RUSAGE_INFO_V2, to) == 0).then_some(r)
+    }?;
+    if started(key.pid) != Some(key.start_us) {
+        return None;
+    }
+    Some(Flow {
+        read: r.ri_diskio_bytesread,
+        written: r.ri_diskio_byteswritten,
+    })
+}
+
+/// The volumes that Finder shows. The system is made of several more.
+fn mounts() -> Vec<Mount> {
+    // SAFETY: with no buffer it only counts them. The second call gets the size of its
+    // buffer, and only as many as it says it filled in are used.
+    let all: Vec<libc::statfs> = unsafe {
+        let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
+        let mut all: Vec<libc::statfs> = Vec::with_capacity(n.max(0) as usize + 4);
+        let room = (all.capacity() * size_of::<libc::statfs>()) as c_int;
+        let n = libc::getfsstat(all.as_mut_ptr(), room, libc::MNT_NOWAIT);
+        all.set_len((n.max(0) as usize).min(all.capacity()));
+        all
+    };
+    let text = |chars: &[std::ffi::c_char]| {
+        let bytes: Vec<u8> = chars.iter().map(|&c| c as u8).collect();
+        c_text(&bytes)
+    };
+    let shown = |s: &&libc::statfs| {
+        let path = text(&s.f_mntonname);
+        s.f_blocks > 0 && (path == "/" || s.f_flags & libc::MNT_DONTBROWSE as u32 == 0)
+    };
+    let mounts = all.iter().filter(shown).map(|s| {
+        let path = text(&s.f_mntonname);
+        Mount {
+            // The system's volume is sealed, and shares its room with this one.
+            space: if path == "/" {
+                space()
+            } else {
+                Some(free_and_total(s))
+            },
+            path: clean(&path).into(),
+            listed: true,
+            io: None,
+        }
+    });
+    mounts.collect()
+}
+
+/// Every interface with what went through it. Unlike in `NetCounters` the counters are
+/// as the system has them, as each is shown by itself.
+#[derive(Default)]
+struct Links {
+    listed: Vec<(c_int, unix::Interface)>,
+    listed_at: Option<Instant>,
+}
+
+impl Links {
+    fn read(&mut self, now: Instant) -> Vec<Link> {
+        let current = |t| now.saturating_duration_since(t) < RELIST_INTERFACES;
+        if !self.listed_at.is_some_and(current) {
+            self.listed_at = Some(now);
+            let indexed = |i: unix::Interface| {
+                let name = CString::new(i.name.as_str()).ok()?;
+                // SAFETY: the name is NUL-terminated.
+                let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                (index != 0).then_some((index as c_int, i))
+            };
+            self.listed = unix::interfaces().into_iter().filter_map(indexed).collect();
+        }
+        let links = self.listed.iter().filter_map(|(index, i)| {
+            let data = interface(*index)?.data;
+            Some(Link {
+                name: clean(&i.name).into(),
+                running: i.running,
+                address: i.address.as_deref().map(Arc::from),
+                flow: Flow {
+                    read: data.ifi_ibytes,
+                    written: data.ifi_obytes,
+                },
+            })
+        });
+        links.collect()
+    }
 }
 
 fn space() -> Option<(u64, u64)> {
@@ -1052,7 +1213,9 @@ mod tests {
         assert_eq!(m.wired, 200 * 16384);
         assert_eq!(m.compressed, 30 * 16384);
         assert_eq!(m.used(), 880 * 16384);
-        assert_eq!(m.swap_used, 1024);
+        assert_eq!((m.swap_used, m.swap_total), (1024, 4096));
+        assert_eq!(m.free, 1_000_000 * 16384);
+        assert_eq!(m.cached, 5_000_000 * 16384);
         // The same values as `DISPATCH_MEMORYPRESSURE_NORMAL`, `_WARN` and `_CRITICAL`.
         let pressure = [1, 2, 4].map(|level| split(0, 0, &vm, None, Some(level)).pressure);
         let want = [Pressure::Normal, Pressure::Warning, Pressure::Critical];
@@ -1155,6 +1318,27 @@ mod tests {
         // An old reading must not come with a new figure for the disk.
         assert!(alone(&[(70, true, false)]).is_empty());
         assert!(alone(&[(80, true, true), (80, true, false)]).is_empty());
+    }
+
+    #[test]
+    fn the_parts_of_the_machine_are_there_if_they_are_wanted() {
+        let mut c = Collector::new().unwrap();
+        assert!(c.sample().unwrap().machine.is_none());
+        c.want(Wants {
+            machine: true,
+            ..Wants::default()
+        });
+        let s = c.sample().unwrap();
+        let m = s.machine.unwrap();
+        let root = m.mounts.iter().find(|m| &*m.path == "/").unwrap();
+        assert!(root
+            .space
+            .is_some_and(|(free, total)| 0 < free && free < total));
+        assert!(m.links.iter().any(|l| &*l.name == "lo0"));
+        let me = std::process::id() as i32;
+        let mine = s.procs.iter().find(|p| p.key.pid == me).unwrap().facts;
+        assert!(mine.threads > Some(0) && mine.resident > Some(1 << 20));
+        assert!(mine.state.is_some() && mine.nice.is_some());
     }
 
     /// Most of the system's own services are one process that we may not read.

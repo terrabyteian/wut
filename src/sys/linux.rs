@@ -15,13 +15,14 @@ use anyhow::{Context, Result};
 
 use super::drm::{Drm, Opened};
 use super::inherit::{settle, Account, Tally};
+use super::mounts::Mounts;
 use super::nvml::Nvml;
 use super::quiet::{Quiet, Reading};
 use super::sharing::{self, Held, Holder, Sharing};
-use super::unix::{load, user_name};
+use super::unix::{interfaces, load, user_name, Interface};
 use super::*;
 use crate::fast::{Clock, Map, Nanos, MS, SEC};
-use crate::identity::{basename, clean, describe, place, Raw};
+use crate::identity::{basename, clean, command, describe, place, Raw};
 
 /// A process keeps its pid and start time across `exec`, so an identity cached
 /// forever can go stale.
@@ -30,8 +31,12 @@ const REIDENTIFY: Nanos = 60 * SEC;
 const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
 /// How often the volume with the home directory is asked for its free space.
 const SPACE_EVERY: Duration = Duration::from_secs(2);
+/// How long the list of processes is good for while none starts or ends.
+const ROLL_CALL_EVERY: Nanos = 10 * SEC;
 /// An answer older than this no longer counts: the volume has stopped answering.
 const SPACE_HOLDS: Duration = Duration::from_secs(6);
+/// An interface can get another address at any time, but hardly ever does.
+const RELIST_INTERFACES: Duration = Duration::from_secs(10);
 const PF_KTHREAD: u64 = 0x0020_0000;
 /// Was forked, and has not started a program of its own.
 const PF_FORKNOEXEC: u64 = 0x40;
@@ -50,6 +55,9 @@ struct Known {
     ended: bool,
     /// The disk use in here is its own, without that of children it has collected.
     usage: Option<Reading<Usage>>,
+    /// `usage` has the CPU time only, as nobody asked for the rest.
+    partial: bool,
+    facts: Facts,
     /// As of when `usage` was read. `None` if it has memory and we cannot see how much.
     held: Option<Held>,
     io: Account,
@@ -80,6 +88,7 @@ pub struct Collector {
     page: u64,
     home: String,
     space: Space,
+    present: Present,
     known: Map<i32, Known>,
     /// Who was there in the last sample and is not in this one.
     gone: Map<i32, Account>,
@@ -89,12 +98,15 @@ pub struct Collector {
     /// Block device or interface name → whether it is real hardware.
     drives: Map<String, bool>,
     links: Map<String, bool>,
+    interfaces: Interfaces,
+    mounts: Mounts,
     nvidia: Option<Nvml>,
     /// Whether that one says whom it works for.
     nvidia_tells: bool,
     drm: Drm,
     /// The graphics card that publishes its load, if any.
     gpu: Option<PathBuf>,
+    wants: Wants,
     generation: u64,
     clock: Clock,
     quiet: Quiet,
@@ -111,6 +123,7 @@ impl Collector {
             page: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64,
             space: Space::watch(home.clone()),
             home,
+            present: Present::default(),
             known: Map::default(),
             gone: Map::default(),
             sharing: Sharing::default(),
@@ -118,6 +131,8 @@ impl Collector {
             users: Map::default(),
             drives: Map::default(),
             links: Map::default(),
+            interfaces: Interfaces::default(),
+            mounts: Mounts::default(),
             gpu: (0..4)
                 .map(|i| PathBuf::from(format!("/sys/class/drm/card{i}/device")))
                 .filter_map(|device| Some((gpu(&device)?.memory_total, device)))
@@ -127,6 +142,7 @@ impl Collector {
             nvidia_tells: nvidia.as_mut().is_some_and(|n| n.work(|_, _| {})),
             nvidia,
             drm: Drm::open(Path::new("/sys")),
+            wants: Wants::default(),
             generation: 0,
             clock: Clock::start(),
             quiet: Quiet::default(),
@@ -134,11 +150,20 @@ impl Collector {
         })
     }
 
+    /// From the next sample on.
+    pub fn want(&mut self, wants: Wants) {
+        if !wants.machine {
+            self.mounts = Mounts::default(); // it has threads
+        }
+        self.wants = wants;
+    }
+
     pub fn host(&self) -> Host {
         let namespace = fs::read_link("/proc/self/ns/pid").unwrap_or_default();
         Host {
             chip: chip(),
             clusters: clusters(Path::new("/sys/devices")),
+            core_ids: core_ids(Path::new("/sys/devices")),
             boot: SystemTime::UNIX_EPOCH + Duration::from_secs(boot_seconds()),
             is_root: unix::is_root(),
             // In a container /proc/stat covers the whole machine; with
@@ -153,23 +178,57 @@ impl Collector {
     pub fn sample(&mut self) -> Result<Sample> {
         let at = Instant::now();
         let mut files = std::mem::take(&mut self.files);
-        let cores = cores(files.read(c"/proc/stat").context("reading /proc/stat")?);
-        let procs = self.procs(&cores, &mut files)?;
+        let stat = files.read(c"/proc/stat").context("reading /proc/stat")?;
+        let (cores, born) = (cores(stat), born(stat));
+        let tasks = files.read(c"/proc/loadavg").and_then(tasks);
+        let procs = self.procs(&cores, born.zip(tasks), &mut files)?;
         let psi = files.read(c"/proc/pressure/memory").map(str::to_string);
         let meminfo = files.read(c"/proc/meminfo");
         let memory = memory(meminfo.context("reading /proc/meminfo")?, psi.as_deref());
+        let mut machine = self.wants.machine.then(Machine::default);
+        let mut disk = None;
+        if let Some(text) = files.read(c"/proc/diskstats") {
+            disk = self.disk(text);
+            if let Some(m) = &mut machine {
+                m.mounts = self.mounts.read(at, text);
+            }
+        }
+        let mut net = None;
+        if let Some(text) = files.read(c"/proc/net/dev") {
+            net = self.net(text);
+            if let Some(m) = &mut machine {
+                m.links = self.interfaces.read(at, text);
+            }
+        }
+        let gpu = match &self.nvidia {
+            Some(card) => card.gpu(0),
+            None => self.gpu.as_deref().and_then(gpu),
+        };
+        if let Some(m) = &mut machine {
+            m.clock = clock(&mut files);
+            m.cards = match &self.nvidia {
+                Some(nvidia) => nvidia.cards(gpu, self.wants.cards),
+                None => gpu
+                    .map(|gpu| Card {
+                        name: "AMD GPU".into(),
+                        gpu: Some(gpu),
+                        ..Card::default()
+                    })
+                    .into_iter()
+                    .collect(),
+            };
+        }
         let sample = Sample {
             at,
             cores,
             procs,
             memory,
             load: load(),
-            disk: files.read(c"/proc/diskstats").and_then(|t| self.disk(t)),
-            net: files.read(c"/proc/net/dev").and_then(|t| self.net(t)),
-            gpu: match &self.nvidia {
-                Some(card) => card.gpu(),
-                None => self.gpu.as_deref().and_then(gpu),
-            },
+            disk,
+            net,
+            gpu,
+            machine,
+            apps: self.wants.apps,
             // Only root would see all of it, and the drivers' figures are good.
             gpu_ns: None,
             space: self.space.at(at),
@@ -178,32 +237,41 @@ impl Collector {
         Ok(sample)
     }
 
-    fn procs(&mut self, cores: &[Ticks], files: &mut Files) -> Result<Vec<RawProc>> {
+    fn procs(
+        &mut self,
+        cores: &[Ticks],
+        count: Option<(u64, u64)>,
+        files: &mut Files,
+    ) -> Result<Vec<RawProc>> {
         let now = self.clock.now();
+        let apps = self.wants.apps;
         let mut quiet = self.quiet;
         let worked: u64 = cores.iter().map(|c| c.busy - c.interrupts).sum();
-        quiet.begin(now, worked * tick_ns());
+        quiet.begin(now, worked * tick_ns(), !apps);
+        let mut present = std::mem::take(&mut self.present);
+        present.update(now, count)?;
         self.generation += 1;
         let mut all = std::mem::take(&mut self.known);
         let mut out = Vec::with_capacity(all.len() + 16);
         let mut forked = Vec::new();
+        let mut waiting = Vec::new();
         let mut drm = std::mem::take(&mut self.drm);
         drm.begin();
         let mut nvidia: Map<i32, u64> = Map::default();
-        if let Some(cards) = self.nvidia.as_mut().filter(|_| self.nvidia_tells) {
+        if let Some(cards) = self.nvidia.as_mut().filter(|_| self.nvidia_tells && apps) {
             cards.work(|pid, ns| *nvidia.entry(pid).or_default() += ns);
         }
-        for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
-            let name = entry.file_name();
-            let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                continue;
-            };
+        for &pid in &present.pids {
             // A process can exit at any point in here; then it is simply gone.
             // A pid cannot come round to another process between two sweeps.
-            let usage = match all.get(&pid).filter(|k| k.confirmed) {
+            let complete = |k: &&Known| k.confirmed && !(apps && k.partial);
+            let usage = match all.get(&pid).filter(complete) {
                 Some(k) => quiet.wait(&k.usage),
                 None => None,
             };
+            if usage.is_some() {
+                waiting.push((pid, out.len()));
+            }
             let usage = usage.or_else(|| self.look(pid, &mut all, &mut quiet, files, now));
             let (Some(usage), Some(known)) = (usage, all.get_mut(&pid)) else {
                 continue;
@@ -211,7 +279,7 @@ impl Collector {
             known.seen = self.generation;
             known.row = out.len();
             let fresh = known.usage.as_ref().is_some_and(|r| quiet.is_fresh(r));
-            if drm.tells {
+            if drm.tells && apps {
                 known.gpu_ns += drm.work(pid, &mut known.cards, files, usage.cpu_ns, now);
             }
             known.gpu_ns += nvidia.get(&pid).copied().unwrap_or(0);
@@ -232,13 +300,29 @@ impl Collector {
                 fresh,
                 ended: known.ended,
                 service_disk: None,
-                gpu_ns: told.then_some(known.gpu_ns),
+                gpu_ns: (told && apps).then_some(known.gpu_ns),
                 footing: match known.held {
+                    _ if !apps => Footing::NotYet,
                     Some(_) => Footing::Sure,
                     None => Footing::Refused,
                 },
+                facts: known.facts,
             });
         }
+        if !apps && quiet.catch_up() {
+            for (pid, row) in waiting {
+                let row: &mut RawProc = &mut out[row];
+                let usage = self.look(pid, &mut all, &mut quiet, files, now);
+                // One that has just ended stays as it was for this once.
+                if let Some(known) = all.get(&pid).filter(|k| k.key == row.key) {
+                    row.usage = usage.or(row.usage);
+                    row.fresh = usage.is_some();
+                    row.identity = known.identity.clone();
+                    (row.ended, row.facts) = (known.ended, known.facts);
+                }
+            }
+        }
+        self.present = present;
         all.retain(|pid, k| {
             let here = k.seen == self.generation;
             if !here {
@@ -246,6 +330,13 @@ impl Collector {
             }
             here
         });
+        if !apps {
+            self.gone.clear();
+            self.known = all;
+            self.drm = drm;
+            self.quiet = quiet;
+            return Ok(out);
+        }
         settle(
             &mut all,
             &self.gone,
@@ -328,6 +419,8 @@ impl Collector {
                         confirmed: false,
                         ended: false,
                         usage: None,
+                        partial: false,
+                        facts: Facts::default(),
                         held: None,
                         io: Account::new(key.start_us),
                         cards: Opened::default(),
@@ -343,11 +436,20 @@ impl Collector {
                 }
             };
             known.ended = stat.ended();
+            known.facts = stat.facts(self.page);
             (known.io.parent, known.io.faults) = (stat.ppid, stat.faults);
             let cpu_ns = stat.cpu_ns();
             // Memory and disk hardly change without any CPU use.
-            let last = known.usage.as_ref().map(|r| r.value);
+            let last = known.usage.as_ref().filter(|_| !known.partial);
+            let last = last.map(|r| r.value);
+            let apps = self.wants.apps;
+            known.partial = !apps;
             let usage = match last {
+                _ if !apps => Usage {
+                    cpu_ns,
+                    footprint: 0,
+                    disk: None,
+                },
                 Some(last) if same && last.cpu_ns == cpu_ns && !quiet.sweeping() => last,
                 _ => {
                     let (mut usage, held) = self.usage(pid, &stat, files);
@@ -404,6 +506,7 @@ impl Collector {
             return Identity {
                 group: "kernel threads".into(),
                 name: clean(&stat.comm).into(),
+                comm: clean(&stat.comm).into(),
                 user,
                 ppid: stat.ppid,
                 ..Identity::default()
@@ -429,6 +532,8 @@ impl Collector {
             group: group.into(),
             name: name.into(),
             detail: detail.into(),
+            comm: clean(&stat.comm).into(),
+            command: command(&args).into(),
             path: clean(&path),
             place,
             user,
@@ -594,6 +699,7 @@ fn arguments(cmdline: &[u8]) -> Vec<String> {
 /// The fields of /proc/<pid>/stat we use.
 struct Stat<'a> {
     comm: Cow<'a, str>,
+    state: u8,
     ppid: i32,
     session: i32,
     flags: u64,
@@ -602,9 +708,12 @@ struct Stat<'a> {
     collected_faults: u64,
     /// User plus system time, in clock ticks.
     cpu: u64,
+    nice: i32,
     threads: u64,
     /// Clock ticks after boot.
     start: u64,
+    /// Pages in memory.
+    resident: u64,
     /// Where its stack begins, which is somewhere else after every `exec`. 0 if that is
     /// not for us to know.
     stack: u64,
@@ -618,19 +727,25 @@ impl<'a> Stat<'a> {
         let open = line.iter().position(|&b| b == b'(')?;
         let close = line.iter().rposition(|&b| b == b')')?;
         let numbers = std::str::from_utf8(line.get(close + 2..)?).ok()?;
-        let f: Vec<&str> = numbers.split_ascii_whitespace().collect();
-        // f[0] is field 3 of proc(5).
+        // f[0] is field 3 of proc(5). There are more than we use.
+        let mut f = [""; 26];
+        for (to, field) in f.iter_mut().zip(numbers.split_ascii_whitespace()) {
+            *to = field;
+        }
         let n = |field: usize| f.get(field - 3)?.parse::<u64>().ok();
         Some(Stat {
             comm: String::from_utf8_lossy(line.get(open + 1..close)?),
+            state: *f.first()?.as_bytes().first()?,
             ppid: f.get(1)?.parse().ok()?,
             session: f.get(3)?.parse().ok()?,
             flags: n(9)?,
             faults: n(10)?,
             collected_faults: n(11)?,
             cpu: n(14)? + n(15)?,
+            nice: f.get(16)?.parse().ok()?,
             threads: n(20)?,
             start: n(22)?,
+            resident: n(24).unwrap_or(0),
             stack: n(28).unwrap_or(0),
         })
     }
@@ -638,6 +753,14 @@ impl<'a> Stat<'a> {
     /// is listed as a zombie then too, but still counts its other threads.
     fn ended(&self) -> bool {
         self.flags & PF_EXITING != 0 && self.threads <= 1
+    }
+    fn facts(&self, page: u64) -> Facts {
+        Facts {
+            state: Some(self.state.into()),
+            threads: Some(self.threads as u32),
+            nice: Some(self.nice),
+            resident: Some(self.resident * page),
+        }
     }
     fn cpu_ns(&self) -> u64 {
         self.cpu * tick_ns()
@@ -668,10 +791,59 @@ fn boot_seconds() -> u64 {
     })
 }
 
+/// What a process has read and written since it was started. Nothing if it is somebody
+/// else's.
+pub fn flow_of(key: ProcKey) -> Option<Flow> {
+    let io = fs::read_to_string(format!("/proc/{}/io", key.pid)).ok()?;
+    process_io(&io).filter(|_| started(key.pid) == Some(key.start_us))
+}
+
 /// When the process that has this pid now was started.
 pub fn started(pid: i32) -> Option<u64> {
     let line = fs::read(format!("/proc/{pid}/stat")).ok()?;
     Some(Stat::parse(&line)?.start_us())
+}
+
+/// How many processes and threads have been started since boot.
+fn born(stat: &str) -> Option<u64> {
+    let line = stat.lines().find_map(|l| l.strip_prefix("processes "))?;
+    line.trim().parse().ok()
+}
+
+/// How many processes and threads there are, as in "0.10 0.20 0.30 1/1234 5678".
+fn tasks(loadavg: &str) -> Option<u64> {
+    let (_, all) = loadavg.split_ascii_whitespace().nth(3)?.split_once('/')?;
+    all.parse().ok()
+}
+
+/// Who is there. Asking the kernel for that means asking for every process, so it is only
+/// done when one can have come or gone.
+#[derive(Default)]
+struct Present {
+    pids: Vec<i32>,
+    /// How many had ever been started, and how many there were.
+    count: Option<(u64, u64)>,
+    at: Nanos,
+}
+
+impl Present {
+    fn update(&mut self, now: Nanos, count: Option<(u64, u64)>) -> Result<()> {
+        // As many as before, and none of them new: they are the same ones. One that was
+        // hidden from us can still turn up, when it goes on as another user.
+        if count.is_some() && count == self.count && now - self.at < ROLL_CALL_EVERY {
+            return Ok(());
+        }
+        (self.count, self.at) = (count, now);
+        self.pids.clear();
+        for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
+            let pid = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok());
+            self.pids.extend(pid);
+        }
+        Ok(())
+    }
 }
 
 fn cores(stat: &str) -> Vec<Ticks> {
@@ -719,6 +891,9 @@ fn memory(meminfo: &str, psi: Option<&str>) -> Memory {
         wired: kernel,
         compressed: 0,
         swap_used: get("SwapTotal").saturating_sub(get("SwapFree")),
+        swap_total: get("SwapTotal"),
+        free: get("MemFree"),
+        cached: get("Cached"),
         pressure: pressure(total - used, total, psi),
     }
 }
@@ -790,24 +965,25 @@ struct Traffic {
     any: Option<Flow>,
 }
 
+/// One line of /proc/net/dev: the name of an interface, and what went through it.
+fn interface(line: &str) -> Option<(&str, Flow)> {
+    let (name, numbers) = line.split_once(':')?;
+    let mut f = numbers.split_ascii_whitespace();
+    let mut next = |skipped| f.nth(skipped).map(|n| n.parse().unwrap_or(0));
+    let (read, written) = (next(0)?, next(7)?);
+    Some((name.trim(), Flow { read, written }))
+}
+
 fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Traffic {
     let mut sum = Traffic::default();
-    for line in text.lines() {
-        let Some((name, numbers)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        let f: Vec<u64> = numbers
-            .split_ascii_whitespace()
-            .map(|n| n.parse().unwrap_or(0))
-            .collect();
-        if name == "lo" || f.len() < 9 {
+    for (name, flow) in text.lines().filter_map(interface) {
+        if name == "lo" {
             continue;
         }
         let add = |to: &mut Option<Flow>| {
             let s = to.get_or_insert_default();
-            s.read += f[0];
-            s.written += f[8];
+            s.read += flow.read;
+            s.written += flow.written;
         };
         add(&mut sum.any);
         if is_real(name) {
@@ -815,6 +991,62 @@ fn netdev(text: &str, mut is_real: impl FnMut(&str) -> bool) -> Traffic {
         }
     }
     sum
+}
+
+/// Network interfaces one by one, with the addresses they had a moment ago.
+#[derive(Default)]
+struct Interfaces {
+    listed: Vec<(Interface, Link)>,
+    at: Option<Instant>,
+}
+
+impl Interfaces {
+    fn read(&mut self, now: Instant, netdev: &str) -> Vec<Link> {
+        let rows = || netdev.lines().filter_map(interface);
+        let known = |name: &str| self.listed.iter().any(|(i, _)| i.name == name);
+        let fresh = self.at.is_some_and(|t| now - t < RELIST_INTERFACES);
+        if !fresh || rows().count() != self.listed.len() || !rows().all(|(n, _)| known(n)) {
+            self.at = Some(now);
+            self.listed = interfaces().into_iter().map(link).collect();
+        }
+        let links = self.listed.iter().filter_map(|(i, link)| {
+            let (_, flow) = rows().find(|(name, _)| *name == i.name)?;
+            Some(Link {
+                flow,
+                ..link.clone()
+            })
+        });
+        links.collect()
+    }
+}
+
+fn link(i: Interface) -> (Interface, Link) {
+    // The card's own address is better than none.
+    let own = || {
+        let file = Path::new("/sys/class/net").join(&i.name).join("address");
+        fs::read_to_string(file).ok()
+    };
+    let address = i.address.clone().or_else(own);
+    let address = address.map(|a| clean(a.trim())).filter(|a| !a.is_empty());
+    let link = Link {
+        name: clean(&i.name).into(),
+        running: i.running,
+        address: address.map(Into::into),
+        flow: Flow::default(),
+    };
+    (i, link)
+}
+
+/// How fast the first core runs, in MHz.
+fn clock(files: &mut Files) -> Option<f64> {
+    let now = files.read(c"/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq");
+    if let Some(khz) = now.and_then(|t| t.trim().parse::<f64>().ok()) {
+        return Some(khz / 1000.0);
+    }
+    // Where that is not for us to control, as in a virtual machine.
+    let line = files.read(c"/proc/cpuinfo")?;
+    let line = line.lines().find(|l| l.starts_with("cpu MHz"))?;
+    line.split_once(':')?.1.trim().parse().ok()
 }
 
 /// AMD publishes its load in sysfs. For NVIDIA see `nvml`; Intel needs root, so
@@ -866,26 +1098,28 @@ impl Space {
 /// volume has no size, like some that programs provide. One that is there but fails
 /// to answer is unknown: the figures of `/` would pass for its own.
 fn space(home: &str) -> Option<(u64, u64)> {
-    let ask = |path: &str| -> std::io::Result<Option<(u64, u64)>> {
-        let path = CString::new(path)?;
-        // SAFETY: zeroed is valid for statvfs, the path is NUL-terminated.
-        let s = unsafe {
-            let mut s: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(path.as_ptr(), &mut s) != 0 {
-                return Err(Error::last_os_error());
-            }
-            s
-        };
-        // These fields are narrower on some architectures.
-        #[allow(clippy::unnecessary_cast)]
-        let unit = s.f_frsize as u64;
-        Ok((s.f_blocks > 0).then_some((s.f_bavail * unit, s.f_blocks * unit)))
-    };
+    let ask = |path: &str| ask_for_space(&CString::new(path)?);
     match ask(home) {
         Ok(Some(space)) => Some(space),
         Err(e) if e.kind() != ErrorKind::NotFound => None,
         _ => ask("/").ok()?,
     }
+}
+
+/// Bytes (free, total) of the volume that this path is on, or nothing if it has no size.
+pub(super) fn ask_for_space(path: &CStr) -> std::io::Result<Option<(u64, u64)>> {
+    // SAFETY: zeroed is valid for statvfs, the path is NUL-terminated.
+    let s = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut s) != 0 {
+            return Err(Error::last_os_error());
+        }
+        s
+    };
+    // These fields are narrower on some architectures.
+    #[allow(clippy::unnecessary_cast)]
+    let unit = s.f_frsize as u64;
+    Ok((s.f_blocks > 0).then_some((s.f_bavail * unit, s.f_blocks * unit)))
 }
 
 fn chip() -> String {
@@ -945,6 +1179,15 @@ fn clusters(devices: &Path) -> Vec<Cluster> {
         .enumerate()
         .map(|(i, (_, cores))| named(name(i), cores))
         .collect()
+}
+
+/// The number of the core that each logical cpu is on. Two threads share one.
+fn core_ids(devices: &Path) -> Vec<u32> {
+    let id = |cpu: usize| -> Option<u32> {
+        let path = devices.join(format!("system/cpu/cpu{cpu}/topology/core_id"));
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    (0..).map_while(id).collect()
 }
 
 /// `0-3,8,10-11`
@@ -1034,6 +1277,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn whoever_comes_and_goes_is_noticed_in_the_next_sample() {
+        let machine = Wants {
+            apps: false,
+            machine: true,
+            cards: false,
+        };
+        for wants in [Wants::default(), machine] {
+            let mut c = Collector::new().unwrap();
+            c.want(wants);
+            let mut there = |pid: i32| {
+                let s = c.sample().unwrap();
+                s.procs.iter().any(|p| p.key.pid == pid)
+            };
+            there(0);
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let came = there(pid);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(came && !there(pid), "{wants:?}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_processes_is_kept_while_nobody_comes_or_goes() {
+        let mut present = Present::default();
+        let mut asked = |secs: u64, count: Option<(u64, u64)>| {
+            present.pids = vec![-1];
+            present.update(SEC * 3600 + secs * SEC, count).unwrap();
+            present.pids != [-1]
+        };
+        assert!(asked(0, Some((7, 3))));
+        assert!(!asked(1, Some((7, 3))));
+        assert!(asked(2, Some((8, 3))), "one ended and another started");
+        assert!(asked(3, Some((8, 2))), "one ended");
+        assert!(!asked(4, Some((8, 2))));
+        assert!(asked(14, Some((8, 2))), "a hidden one could have turned up");
+        assert!(
+            asked(15, None) && asked(16, None),
+            "there is no way to tell"
+        );
+        assert_eq!(
+            born("cpu 1 2\nprocesses 1234\nprocs_running 1\n"),
+            Some(1234)
+        );
+        assert_eq!(tasks("0.10 0.20 0.30 1/1234 5678\n"), Some(1234));
+        assert_eq!((born("cpu 1 2\n"), tasks("0.10 0.20")), (None, None));
     }
 
     const SHARED: usize = 64 << 20;

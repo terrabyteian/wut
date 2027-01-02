@@ -18,6 +18,8 @@ const LEAVE: &str = "\x1b[?1049l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
 const MARK_PASTE: &str = "\x1b[?2004h";
 const DO_NOT_MARK_PASTE: &str = "\x1b[?2004l";
+const TAKE_MOUSE: &str = "\x1b[?1002h\x1b[?1006h";
+const LEAVE_MOUSE: &str = "\x1b[?1006l\x1b[?1002l";
 
 /// Who the terminal belongs to.
 #[derive(Clone, Copy, PartialEq)]
@@ -142,6 +144,8 @@ impl Terminal {
         };
         let before = settings(&theirs);
         with_its_own_files(&mut command);
+        // Without the settings of whoever runs the tests.
+        command.env("XDG_CONFIG_HOME", "/nonexistent");
         let end = || Stdio::from(theirs.try_clone().unwrap());
         command.stdin(end()).stdout(end());
         command.stderr(match owner {
@@ -312,7 +316,7 @@ impl Terminal {
         while let Ok(bytes) = self.screen.recv_timeout(Duration::from_millis(200)) {
             self.seen.push_str(&String::from_utf8_lossy(&bytes));
         }
-        for undone in [LEAVE, SHOW_CURSOR, DO_NOT_MARK_PASTE] {
+        for undone in [LEAVE, SHOW_CURSOR, DO_NOT_MARK_PASTE, LEAVE_MOUSE] {
             assert!(self.seen.contains(undone), "no {undone:?}");
         }
         let after = settings(&self.user);
@@ -416,7 +420,7 @@ fn run(args: &[&str]) -> Output {
 
 #[test]
 fn keys_switch_panes_and_quit() {
-    let mut t = Terminal::open(&["-i", "100"]);
+    let mut t = Terminal::open(&["-a", "-i", "100"]);
     t.wait_for("Most memory");
     t.press("t");
     t.wait_for("Most CPU");
@@ -426,11 +430,54 @@ fn keys_switch_panes_and_quit() {
     t.gives_the_terminal_back();
 }
 
+#[test]
+fn it_begins_with_processes_and_takes_the_mouse_there() {
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_for(TAKE_MOUSE);
+    t.wait_to_see("Pid: Program:");
+    t.press("\x1b[<0;12;1M\x1b[<0;12;1m"); // on "menu", which is a button
+    t.wait_to_see("├─┤├┤ │  ├─┘"); // "help", in large letters
+    t.press("m");
+    t.wait_to_see("Pid: Program:");
+    t.press("\t");
+    t.wait_for(LEAVE_MOUSE); // text can be selected again
+    t.wait_to_see("Most memory");
+    t.press("\t");
+    t.wait_to_see("Most CPU");
+    t.press("\t");
+    t.wait_for(TAKE_MOUSE);
+    t.wait_to_see("Pid: Program:");
+    t.press("q");
+    t.gives_the_terminal_back();
+}
+
+#[test]
+fn a_process_is_only_sent_a_signal_when_that_was_confirmed() {
+    let program = Program::new("term");
+    let (mut one, mut other) = (program.start("go"), program.start("stay"));
+    let mut t = Terminal::open(&["-i", "100"]);
+    t.wait_to_see("Pid: Program:");
+    let filter = program.filter("go");
+    t.press(&format!("f{filter}\r"));
+    t.wait_to_see("0/1\x1b"); // none of one is selected, and nobody else is there to stop
+    t.press("\x1b[B"); // down
+    t.wait_to_see("1/1\x1b");
+    t.press("ty"); // the answer is ahead of the question
+    t.wait_to_see("To PID: ");
+    std::thread::sleep(Duration::from_secs(1)); // to read it
+    assert!(one.runs(), "stopped without asking");
+    t.press("y");
+    assert_eq!(one.ended_by(), Some(libc::SIGTERM));
+    t.press("q");
+    t.gives_the_terminal_back();
+    assert!(other.runs(), "stopped, and nobody was asked about it");
+}
+
 /// wut with a filter that leaves only what was started with "go", and a question about it.
 #[track_caller]
 fn ask_to_stop(program: &Program, keys: &str, question: &str) -> Terminal {
     let filter = program.filter("go");
-    let mut t = Terminal::open(&["-i", "100"]);
+    let mut t = Terminal::open(&["-a", "-i", "100"]);
     t.wait_for("GB"); // the first sample, and the processes are in it
     t.press(&format!("/{filter}\r"));
     t.wait_to_see(&format!("“{filter}”")); // from here on, there is nobody else to stop
@@ -491,7 +538,7 @@ fn it_says_who_could_not_be_stopped() {
 
 #[test]
 fn pasted_text_is_not_taken_for_keys() {
-    let mut t = Terminal::open(&["-i", "100"]);
+    let mut t = Terminal::open(&["-a", "-i", "100"]);
     t.wait_for(MARK_PASTE);
     t.press("\x1b[200~q\x1b[201~");
     t.press("/\x1b[200~nobody\r\n\x1b[201~");
@@ -513,9 +560,11 @@ fn a_signal_ends_it_like_a_key_does() {
 #[test]
 fn it_can_be_ended_when_the_terminal_stops_reading() {
     // All at once, as each of them has to be waited for.
-    let mut stuck: Vec<Terminal> = (0..4).map(|_| Terminal::open(&["-i", "100"])).collect();
+    let mut stuck: Vec<Terminal> = (0..4)
+        .map(|_| Terminal::open(&["-a", "-i", "100"]))
+        .collect();
     let mut command = Command::new(WUT);
-    command.args(["-i", "100"]);
+    command.args(["-a", "-i", "100"]);
     let mut owner = Terminal::start(command, Owner::Wut);
     for t in stuck.iter_mut().chain([&mut owner]) {
         t.wait_for("Most memory");
@@ -550,12 +599,12 @@ fn it_can_be_ended_when_the_terminal_stops_reading() {
 fn it_leaves_the_screen_when_it_was_only_held_up() {
     // By the time it goes on, its three seconds are over. Nothing keeps the terminal.
     let mut command = Command::new(WUT);
-    command.args(["-i", "10000"]);
+    command.args(["-a", "-i", "10000"]);
     let mut t = Terminal::start(command, Owner::Wut);
     t.wait_for("Most memory");
     std::thread::sleep(Duration::from_secs(1)); // both early samples are in, and it waits
     t.signal(libc::SIGTERM);
-    // Long enough for that to arrive, but mostly not to act on it: that can take 200 ms.
+    // Long enough for that to arrive, but mostly not to act on it: that can take half a second.
     std::thread::sleep(Duration::from_millis(30));
     t.signal(libc::SIGSTOP);
     std::thread::sleep(Duration::from_millis(3500));
@@ -574,7 +623,7 @@ fn open_as_job(then: &str) -> Option<Terminal> {
         eprintln!("not tested: there is no {DASH} here to stop and resume wut");
         return None;
     }
-    const JOB: &str = r#"set -m; sh -c 'echo $$ >&2; exec "$0" -i 100 2>&1' "$0"; "#;
+    const JOB: &str = r#"set -m; sh -c 'echo $$ >&2; exec "$0" -a -i 100 2>&1' "$0"; "#;
     let script = format!("{JOB} {then}; echo $? >&2");
     Some(Terminal::open_in_shell(DASH, &script))
 }
@@ -628,7 +677,7 @@ fn it_can_be_ended_in_the_background() {
 #[cfg(target_os = "linux")]
 #[test]
 fn it_can_be_ended_when_the_terminal_is_stopped() {
-    let mut t = Terminal::open(&["-i", "100"]);
+    let mut t = Terminal::open(&["-a", "-i", "100"]);
     t.wait_for("Most memory");
 
     // Only the main thread takes the alarm that is about to come.
@@ -658,7 +707,7 @@ fn it_can_be_ended_when_the_terminal_is_stopped() {
 #[test]
 fn a_closed_terminal_ends_it_like_a_key_does() {
     // It finds out from a frame that cannot be drawn.
-    let mut t = Terminal::open(&["-i", "100"]);
+    let mut t = Terminal::open(&["-a", "-i", "100"]);
     t.wait_for("Most memory");
     t.close();
     let status = t.status();
@@ -666,7 +715,7 @@ fn a_closed_terminal_ends_it_like_a_key_does() {
 
     // Or, when the next frame is far away, from a signal. The system sends that to
     // those whose controlling terminal it was, which this one is not.
-    let mut t = Terminal::open(&["-i", "10000"]);
+    let mut t = Terminal::open(&["-a", "-i", "10000"]);
     t.wait_for("Most memory");
     t.close();
     // SAFETY: takes plain integers.
@@ -678,7 +727,7 @@ fn a_closed_terminal_ends_it_like_a_key_does() {
 #[test]
 fn it_ends_well_when_the_shell_goes_first() {
     // How wut ended is said by a second shell, which outlives the hangup.
-    let script = "(trap '' HUP; \"$0\" -i 100 2>&1; echo $? >&2); :";
+    let script = "(trap '' HUP; \"$0\" -a -i 100 2>&1; echo $? >&2); :";
     let mut t = Terminal::open_in_shell("/bin/sh", script);
     t.wait_for("Most memory");
     // On macOS this alone takes the terminal away, and with other errors than closing it.

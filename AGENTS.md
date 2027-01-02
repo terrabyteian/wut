@@ -5,17 +5,22 @@ Default branch is **master** (not main).
 
 ## What it is for
 
-One screen that says what the machine is doing and who is responsible, without
-hopping around. Weigh every change against that:
+It says what the machine is doing and who is responsible. Weigh every change against
+that:
 
-- **Readable first.** Words before numbers, one row per app. Two panes, usage and
-  temperatures, built the same way; think hard before there is a third.
+- **The monitor**, which is there first, is btop's view for less: same places, same keys,
+  same settings and themes. Where it differs there is a reason, and it is in `README.md`.
+  Compare it with btop at the same size when you change how it looks. It is written from
+  scratch; do not copy btop's code, which has another license.
+- **Readable first** in the other two panes, usage and temperatures. Words before numbers,
+  one row per app, both built the same way.
 - **Never invent a number.** What the system will not tell us is `None` in the
   code and `–` on screen, never 0. Estimates are marked `~`.
 - **Alone.** wut starts no other program and asks for no privileges.
 - **Cheap.** A monitor must not be what it reports. It shows its own CPU use in
-  the title line; look at it before and after a change to the collector. A slight
-  rise is fine where it makes a number more accurate.
+  the title line of the other panes; look at it before and after a change to the
+  collector. Only what is on the screen is read, see `sys::Wants`, and the monitor is to
+  stay cheaper than btop. A slight rise is fine where it makes a number more accurate.
 
 ## Layout
 
@@ -24,17 +29,22 @@ hopping around. Weigh every change against that:
   `linux.rs` supply them. A `Thermometer` (`smc.rs`; `hwmon.rs` with `nvml.rs`) reads the sensors
   on a thread of its own; `drm.rs` and `nvml.rs` say whom a graphics card works for on
   Linux, `iokit.rs` on macOS; `unix.rs` is what both do the same way, `quiet.rs`
-  decides which idle processes can go unread, `inherit.rs` keeps what a child did to
-  the disk from being shown again on its parent (Linux), and `sharing.rs` counts memory
-  once that forked processes share (Linux). Wording that differs between
+  decides which idle processes can go unread, `mounts.rs` knows the volumes and how busy
+  their drives are (Linux), `inherit.rs` keeps what a child did to the disk from being
+  shown again on its parent (Linux), and `sharing.rs` counts memory once that forked
+  processes share (Linux). Wording that differs between
   systems is in `sys::WORDS`.
 - `src/args.rs`: the command line, by hand: a library for three flags was a third of
-  the program. The binary is about 1 MB; look at its size before adding a dependency.
+  the program. The binary is under 2 MB; look at its size before adding a dependency.
 - `src/identity.rs`: which app a process belongs to, and what to call it.
 - `src/origin.rs`: whether the processes of a row are one program: a mark for different
   places, a list for the question before a stop. No I/O either.
 - `src/model.rs`: counters to rates, and grouping. `src/heat.rs`: temperatures over
   time. No I/O in either.
+- `src/monitor/`: the view of btop. `mod.rs` has state, keys and mouse, `layout.rs` where
+  panels go, `list.rs` the processes, `dialog.rs` what opens over them, and `draw/` a file
+  for each panel. `src/settings.rs` reads btop's settings, `src/theme.rs` its themes;
+  neither writes anything.
 - `src/app.rs`, `src/ui.rs`: input and state, then drawing; `src/ui/heat.rs` is the
   temperature pane. `src/screen.rs` puts
   the result on the terminal.

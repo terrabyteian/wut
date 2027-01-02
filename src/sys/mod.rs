@@ -16,7 +16,7 @@ mod quiet;
 #[cfg(any(target_os = "linux", test))]
 mod sharing;
 mod unix;
-pub use unix::{own_cpu_ns, signal};
+pub use unix::{clock_text, host_name, login, own_cpu_ns, renice, signal, signals, Pattern};
 
 #[cfg(target_os = "macos")]
 mod coalition;
@@ -29,7 +29,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod smc;
 #[cfg(target_os = "macos")]
-pub use macos::{started, Collector};
+pub use macos::{flow_of, started, Collector};
 #[cfg(target_os = "macos")]
 pub use smc::Thermometer;
 
@@ -40,11 +40,13 @@ mod hwmon;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod mounts;
+#[cfg(target_os = "linux")]
 mod nvml;
 #[cfg(target_os = "linux")]
 pub use hwmon::Thermometer;
 #[cfg(target_os = "linux")]
-pub use linux::{started, Collector};
+pub use linux::{flow_of, started, Collector};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!(
     "wut has no collector for this system; see src/sys/mod.rs for what a port must provide"
@@ -83,10 +85,35 @@ pub struct ProcKey {
     pub start_us: u64,
 }
 
+/// What the screen has a use for. Finding out less is most of what makes wut cheap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wants {
+    /// What each app uses of the GPU and the drives, and how much of its memory is its
+    /// own. That takes about ten times as long as all the rest together.
+    pub apps: bool,
+    /// Mounted volumes, network interfaces, every graphics card and the clock.
+    pub machine: bool,
+    /// All that a graphics card can say about itself. Some of it takes long to answer.
+    pub cards: bool,
+}
+
+impl Default for Wants {
+    fn default() -> Self {
+        Wants {
+            apps: true,
+            machine: false,
+            cards: false,
+        }
+    }
+}
+
 /// Facts that do not change while we run.
 pub struct Host {
     pub chip: String,
     pub clusters: Vec<Cluster>,
+    /// By logical cpu id, the number that its temperature sensor goes by. Empty if
+    /// that is not known.
+    pub core_ids: Vec<u32>,
     pub boot: SystemTime,
     pub is_root: bool,
     /// Whether every process that can use the CPU is visible to us.
@@ -117,6 +144,81 @@ pub struct Sample {
     /// Bytes (free, total) on the volume that holds user data.
     pub space: Option<(u64, u64)>,
     pub procs: Vec<RawProc>,
+    /// Only if it was asked for, see `Wants`.
+    pub machine: Option<Machine>,
+    /// Whether `Wants::apps` was asked for.
+    pub apps: bool,
+}
+
+/// The parts of a machine one by one, where the rest of a `Sample` has their sum.
+#[derive(Clone, Default, Debug)]
+pub struct Machine {
+    /// How fast the first core runs, in MHz.
+    pub clock: Option<f64>,
+    /// In the order they were mounted.
+    pub mounts: Vec<Mount>,
+    pub links: Vec<Link>,
+    /// The same ones, in the same order, as the graphics cards of `Sensors`.
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mount {
+    /// Where it is, which is what it goes by.
+    pub path: Arc<str>,
+    /// It is one that this machine is set up with.
+    pub listed: bool,
+    /// Bytes (free, total), once the volume has answered.
+    pub space: Option<(u64, u64)>,
+    /// Of the drive or partition that it is on, since boot.
+    pub io: Option<DriveUse>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct DriveUse {
+    pub flow: Flow,
+    /// Milliseconds in which it had something to do.
+    pub busy_ms: u64,
+}
+
+/// A network interface.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub name: Arc<str>,
+    /// It has a connection.
+    pub running: bool,
+    /// The first one it has, or what it is called on the wire if it has none.
+    pub address: Option<Arc<str>>,
+    /// Since boot.
+    pub flow: Flow,
+}
+
+/// A graphics card.
+#[derive(Clone, Default, Debug)]
+pub struct Card {
+    pub name: Arc<str>,
+    pub gpu: Option<Gpu>,
+    /// The most it is allowed to draw.
+    pub watts_limit: Option<f64>,
+    /// Only if `Wants::cards`.
+    pub more: CardDetails,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CardDetails {
+    /// MHz.
+    pub clock: Option<f64>,
+    pub memory_clock: Option<f64>,
+    /// 0 is the fastest.
+    pub performance_state: Option<u32>,
+    /// 0.0..=1.0, as are the next two.
+    pub encoder: Option<f64>,
+    pub decoder: Option<f64>,
+    /// How much of the time its memory was being read or written.
+    pub memory_busy: Option<f64>,
+    /// Bytes per second from and to the rest of the machine.
+    pub received: Option<f64>,
+    pub sent: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -160,6 +262,11 @@ pub struct Memory {
     /// What the compressor occupies, not what it holds.
     pub compressed: u64,
     pub swap_used: u64,
+    pub swap_total: u64,
+    /// Holds nothing at all.
+    pub free: u64,
+    /// Files that are kept in case somebody wants them again.
+    pub cached: u64,
     pub pressure: Pressure,
 }
 
@@ -194,6 +301,19 @@ pub struct RawProc {
     pub gpu_ns: Option<u64>,
     /// How good `usage.footprint` is.
     pub footing: Footing,
+    pub facts: Facts,
+}
+
+/// What else the system says about a process. `None` is unknown.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Facts {
+    /// The letter `ps` has for what it is doing.
+    pub state: Option<char>,
+    pub threads: Option<u32>,
+    pub nice: Option<i32>,
+    /// Bytes it has in memory, with all that others can have there too. Good for
+    /// comparing with other monitors, not for adding up.
+    pub resident: Option<u64>,
 }
 
 #[allow(dead_code)] // macOS has the exact figure of whatever it tells about
@@ -202,7 +322,8 @@ pub enum Footing {
     Sure,
     /// It is changing a lot, or part of it can also be in the figures of others.
     Estimate,
-    /// Unknown, but will be known soon. Until then it is in the figures of others.
+    /// Unknown, but will be known soon. Until then it is in the figures of others. Also
+    /// if nobody has asked, see `Wants::apps`.
     NotYet,
     /// Unknown, as the system does not tell.
     Refused,
@@ -215,6 +336,16 @@ pub struct Usage {
     pub footprint: u64,
     /// Can be refused even when the rest is not.
     pub disk: Option<Flow>,
+}
+
+/// Who is looking at the temperatures.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Audience {
+    /// Nobody, but they are in the headline if something gets too hot.
+    Nobody,
+    /// Somebody who sees those of the processor and the graphics cards.
+    Main,
+    Everything,
 }
 
 /// What the temperature sensors say, read by a `Thermometer`. That is a thread of

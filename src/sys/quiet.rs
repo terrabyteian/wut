@@ -20,6 +20,8 @@ const SWEEP_EVERY: Nanos = 500 * MS;
 /// With CPU time unaccounted for.
 const SWEEP_SOONER: Nanos = 250 * MS;
 const UNACCOUNTED: Nanos = 100 * MS;
+/// Samples further apart than this all sweep.
+const RESTS_UP_TO: Nanos = 2500 * MS;
 /// A little slack, or a sample arriving 1 ms early would skip one more.
 const SLACK: Nanos = 20 * MS;
 
@@ -45,19 +47,43 @@ pub struct Quiet {
 
 impl Quiet {
     /// Starts a sample. `busy` is what all cores together have worked since boot.
-    pub fn begin(&mut self, now: Nanos, busy: Nanos) {
+    /// With `catches_up`, there is at most one sweep in two samples, however far those
+    /// are apart: whoever says so calls `catch_up` as well.
+    pub fn begin(&mut self, now: Nanos, busy: Nanos, catches_up: bool) {
+        let gap = now - self.now;
         // As of the last sample: nobody has been asked about the time since.
-        let unaccounted = self.busy.saturating_sub(self.busy_then + self.accounted);
-        let wait = if unaccounted >= UNACCOUNTED {
+        let wait = if self.unaccounted() >= UNACCOUNTED {
             SWEEP_SOONER
+        } else if catches_up && gap <= RESTS_UP_TO {
+            SWEEP_EVERY.max(gap + gap / 2)
         } else {
             SWEEP_EVERY
         };
         (self.now, self.busy) = (now, busy);
         self.sweeping = now - self.swept_at + SLACK >= wait;
         if self.sweeping {
-            (self.swept_at, self.busy_then, self.accounted) = (now, busy, 0);
+            self.swept();
         }
+    }
+
+    /// Call this once those under watch have been read. If the cores were busy with more
+    /// than that, this sample becomes a sweep after all, and the others are read as well.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn catch_up(&mut self) -> bool {
+        if self.sweeping || self.unaccounted() < UNACCOUNTED {
+            return false;
+        }
+        self.sweeping = true;
+        self.swept();
+        true
+    }
+
+    fn unaccounted(&self) -> Nanos {
+        self.busy.saturating_sub(self.busy_then + self.accounted)
+    }
+
+    fn swept(&mut self) {
+        (self.swept_at, self.busy_then, self.accounted) = (self.now, self.busy, 0);
     }
 
     /// Whether every process is read in this sample.
@@ -126,7 +152,7 @@ mod tests {
     fn reads(step: u64, value: fn(u64) -> u64, busy: fn(u64) -> u64) -> Vec<u64> {
         let (mut quiet, mut slot, mut out) = (Quiet::default(), None, Vec::new());
         for ms in (0..=5000).step_by(step as usize) {
-            quiet.begin(SEC * 3600 + ms * MS, busy(ms) * MS);
+            quiet.begin(SEC * 3600 + ms * MS, busy(ms) * MS, false);
             let got = quiet.read(
                 &mut slot,
                 |v| *v,
@@ -161,7 +187,7 @@ mod tests {
         let (mut quiet, mut hot, mut idle) = (Quiet::default(), None, None);
         let mut sweeps = Vec::new();
         for ms in (0..100).map(|i| i * 50) {
-            quiet.begin(SEC * 3600 + ms * MS, ms * MS);
+            quiet.begin(SEC * 3600 + ms * MS, ms * MS, false);
             quiet.read(&mut hot, |v| *v, || Some(ms * MS));
             let mut asked = false;
             quiet.read(
@@ -177,5 +203,28 @@ mod tests {
             }
         }
         assert_eq!(sweeps, [3000, 3500, 4000, 4500]);
+    }
+
+    #[test]
+    fn far_apart_every_other_sample_sweeps_unless_there_is_something_to_find() {
+        // When an idle counter is read, with a core busy from `busy_from` on.
+        let sweeps = |step: u64, busy_from: u64| -> Vec<u64> {
+            let (mut quiet, mut slot, mut out) = (Quiet::default(), None, Vec::new());
+            for i in 0..12 {
+                let ms = i * step;
+                let busy = ms.saturating_sub(busy_from);
+                quiet.begin(SEC * 3600 + ms * MS, busy * MS, true);
+                if quiet.wait(&slot).is_none() || quiet.catch_up() {
+                    quiet.note(&mut slot, |v| *v, 5);
+                    out.push(i);
+                }
+            }
+            out
+        };
+        assert_eq!(sweeps(2000, u64::MAX), [0, 1, 2, 4, 6, 8, 10]);
+        assert_eq!(sweeps(1000, u64::MAX), [0, 1, 2, 4, 6, 8, 10]);
+        assert_eq!(sweeps(4000, u64::MAX), (0..12).collect::<Vec<_>>());
+        // It starts right after a sweep, and is found with the next sample.
+        assert_eq!(sweeps(2000, 12_000), [0, 1, 2, 4, 6, 7, 8, 9, 10, 11]);
     }
 }

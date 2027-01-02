@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use crate::fast::{Clock, Map, Nanos, Set, MS, SEC};
 use crate::heat::{self, Heat};
 use crate::identity::Identity;
-use crate::sys::{Flow, Footing, Gpu, Memory, Pressure, ProcKey, Sample, Sensors, Ticks};
+use crate::sys::{
+    Card, DriveUse, Facts, Flow, Footing, Gpu, Machine, Memory, Pressure, ProcKey, Sample, Sensors,
+    Ticks,
+};
 
 const WINDOW: Nanos = SEC;
 /// Unaccounted CPU time is a small difference between large sums, so it is
@@ -84,6 +87,7 @@ struct Tracked {
     gpu: Series<u64>,
     memory: Option<u64>,
     footing: Footing,
+    facts: Facts,
     /// Its counters could be read in the last sample it was in.
     known: bool,
     /// As in `RawProc`.
@@ -201,6 +205,9 @@ pub struct Proc {
     /// or because it has ended.
     pub withheld: PerFigure,
     pub exited: bool,
+    pub facts: Facts,
+    /// CPU time it has used since it was started, in nanoseconds.
+    pub cpu_ns: Option<u64>,
 }
 
 /// Everything the screen shows for one instant.
@@ -222,6 +229,47 @@ pub struct View {
     pub history: History,
     pub verdict: Vec<Remark>,
     pub heat: Arc<Heat>,
+    /// Only if that was asked for, see `sys::Wants`.
+    pub machine: Option<Parts>,
+}
+
+/// A machine part by part, see `sys::Machine`.
+#[derive(Clone, Default)]
+pub struct Parts {
+    pub clock: Option<f64>,
+    pub mounts: Vec<Mount>,
+    pub links: Vec<Link>,
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone)]
+pub struct Mount {
+    pub path: Arc<str>,
+    pub listed: bool,
+    pub space: Option<(u64, u64)>,
+    /// Nothing if nobody counts, or there is only one reading yet.
+    pub io: Option<Io>,
+}
+
+/// What a drive has been doing.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Io {
+    /// Bytes per second.
+    pub read: f64,
+    pub written: f64,
+    /// 0.0..=1.0 of the time.
+    pub busy: f64,
+}
+
+#[derive(Clone)]
+pub struct Link {
+    pub name: Arc<str>,
+    pub running: bool,
+    pub address: Option<Arc<str>>,
+    /// Since boot.
+    pub total: Flow,
+    /// Bytes per second, down and up.
+    pub rate: Option<(f64, f64)>,
 }
 
 impl View {
@@ -350,6 +398,11 @@ pub struct Model {
     clock: Option<Clock>,
     first: Option<Nanos>,
     previous: Option<Nanos>,
+    /// Since when it is known what each app uses, if it is. Nobody asks as long as that
+    /// is not on the screen.
+    apps_since: Option<Nanos>,
+    drives: Map<Arc<str>, Series<DriveUse>>,
+    links: Map<Arc<str>, Series<Flow>>,
     tracked: Map<ProcKey, Tracked>,
     cores: Vec<Series<Ticks>>,
     disk: Series<Flow>,
@@ -380,6 +433,9 @@ impl Model {
             clock: None,
             first: None,
             previous: None,
+            apps_since: None,
+            drives: Map::default(),
+            links: Map::default(),
             tracked: Map::default(),
             cores: Vec::new(),
             disk: Series::new(),
@@ -414,6 +470,13 @@ impl Model {
     pub fn sample(&mut self, s: Sample, own_cpu_ns: u64) -> View {
         let now = self.clock.get_or_insert(Clock::from(s.at)).at(s.at);
         let first = *self.first.get_or_insert(now);
+        self.apps_since = match (self.apps_since, self.previous) {
+            _ if !s.apps => None,
+            // What there was before the first sample is not counted to begin with.
+            (None, None) => Some(0),
+            (None, Some(_)) => Some(now),
+            (since, _) => since,
+        };
         self.track(&s, now);
 
         self.cores.resize_with(s.cores.len(), Series::new);
@@ -493,6 +556,7 @@ impl Model {
             disk: rate(&self.disk, WINDOW),
             net: rate(&self.net, WINDOW),
             space: s.space,
+            machine: s.machine.map(|m| self.parts(m, now)),
             procs,
             own: own.map_or(0.0, |((t0, a), (t1, b))| {
                 b.saturating_sub(a) as f64 / 1e9 / seconds(t1 - t0).max(0.001)
@@ -512,7 +576,68 @@ impl Model {
         view
     }
 
+    fn parts(&mut self, m: Machine, now: Nanos) -> Parts {
+        // What is not there any more starts over when it comes back.
+        let mounts = &m.mounts;
+        self.drives
+            .retain(|path, _| mounts.iter().any(|m| m.path == *path && m.io.is_some()));
+        let links = &m.links;
+        self.links
+            .retain(|name, _| links.iter().any(|l| l.name == *name));
+        let mounts = m.mounts.into_iter().map(|m| {
+            let io = m.io.and_then(|io| {
+                let series = self
+                    .drives
+                    .entry(m.path.clone())
+                    .or_insert_with(Series::new);
+                if series.last().is_some_and(|(_, l)| io.busy_ms < l.busy_ms) {
+                    *series = Series::new(); // another drive
+                }
+                series.push(now, io, WINDOW);
+                let (t1, b) = series.last()?;
+                let (t0, a) = series.base(t1, WINDOW)?;
+                let secs = seconds(t1.saturating_sub(t0));
+                let per_second = |a: u64, b: u64| b.saturating_sub(a) as f64 / secs;
+                (secs > 0.0).then(|| Io {
+                    read: per_second(a.flow.read, b.flow.read),
+                    written: per_second(a.flow.written, b.flow.written),
+                    busy: (per_second(a.busy_ms, b.busy_ms) / 1000.0).min(1.0),
+                })
+            });
+            Mount {
+                path: m.path,
+                listed: m.listed,
+                space: m.space,
+                io,
+            }
+        });
+        let mounts = mounts.collect();
+        let links = m.links.into_iter().map(|l| {
+            let series = self.links.entry(l.name.clone()).or_insert_with(Series::new);
+            let reset =
+                |(_, last): (_, Flow)| l.flow.read < last.read || l.flow.written < last.written;
+            if series.last().is_some_and(reset) {
+                *series = Series::new();
+            }
+            series.push(now, l.flow, WINDOW);
+            Link {
+                rate: rate(series, WINDOW),
+                name: l.name,
+                running: l.running,
+                address: l.address,
+                total: l.flow,
+            }
+        });
+        Parts {
+            clock: m.clock,
+            mounts,
+            links: links.collect(),
+            cards: m.cards,
+        }
+    }
+
     fn track(&mut self, s: &Sample, now: Nanos) {
+        let apps_since = self.apps_since.unwrap_or(now);
         for p in &s.procs {
             let t = self.tracked.entry(p.key).or_insert_with(|| Tracked {
                 identity: p.identity.clone(),
@@ -521,6 +646,7 @@ impl Model {
                 gpu: Series::new(),
                 memory: None,
                 footing: Footing::Sure,
+                facts: p.facts,
                 known: false,
                 ended: false,
                 born_after: self.previous,
@@ -533,6 +659,10 @@ impl Model {
             }
             t.last_seen = now;
             t.known = p.usage.is_some();
+            t.facts = p.facts;
+            // It had used nothing when it was born, but by the time that somebody asked
+            // it may have used a lot.
+            let born = t.born_after.filter(|b| *b >= apps_since);
             t.ended = p.ended;
             // Others can change it, also while the process itself is idle.
             t.footing = p.footing;
@@ -544,7 +674,7 @@ impl Model {
                 t.push_cpu(now, u.cpu_ns);
                 match (u.disk, p.service_disk) {
                     (Some(disk), _) => {
-                        if let (None, Some(birth)) = (t.disk.last(), t.born_after) {
+                        if let (None, Some(birth)) = (t.disk.last(), born) {
                             t.disk.push(birth, Flow::default(), WINDOW);
                         }
                         t.disk.push(now, disk, WINDOW);
@@ -555,7 +685,7 @@ impl Model {
                 }
             }
             if let Some(ns) = p.gpu_ns {
-                if let (None, Some(birth)) = (t.gpu.last(), t.born_after) {
+                if let (None, Some(birth)) = (t.gpu.last(), born) {
                     t.gpu.push(birth, 0, WINDOW);
                 }
                 t.gpu.push(now, ns, WINDOW);
@@ -596,6 +726,8 @@ impl Model {
                     disk,
                     withheld: t.withheld(),
                     exited: t.exited,
+                    facts: t.facts,
+                    cpu_ns: t.cpu.last().map(|(_, ns)| ns),
                 })
             })
             .collect()
@@ -628,6 +760,8 @@ impl Model {
                 disk: None,
                 withheld: PerFigure::default(),
                 exited: false,
+                facts: Facts::default(),
+                cpu_ns: None,
             });
         }
     }
@@ -787,6 +921,7 @@ pub mod tests {
             service_disk: None,
             gpu_ns: None,
             footing: Footing::Sure,
+            facts: Facts::default(),
         }
     }
 
@@ -812,6 +947,8 @@ pub mod tests {
             gpu_ns: None,
             space: None,
             procs,
+            machine: None,
+            apps: true,
         }
     }
 
@@ -1273,6 +1410,8 @@ pub mod tests {
             disk: None,
             withheld: PerFigure::default(),
             exited: false,
+            facts: Facts::default(),
+            cpu_ns: None,
         };
         let mut v = View {
             cores: vec![0.05; 10],

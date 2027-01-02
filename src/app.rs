@@ -5,15 +5,16 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 
 use crate::fast::{Map, Set};
 use crate::heat::{Heat, Part};
 use crate::model::{group, Group, PerFigure, Proc, View};
 
 use crate::identity::clean;
+use crate::monitor::{Monitor, Seen};
 use crate::origin::{self, Mix};
-use crate::sys::{Host, ProcKey};
+use crate::sys::{Audience, Host, ProcKey, Wants};
 
 /// Values move with every sample, rows only this often: a table that
 /// reshuffles four times a second cannot be read.
@@ -29,17 +30,19 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// pasted or typed ahead comes within milliseconds, and somebody typing into the wrong
 /// window leaves about a quarter of a second between keys. Reading the question and
 /// deciding takes longer than this.
-const READ_FIRST: Duration = Duration::from_millis(500);
+pub const READ_FIRST: Duration = Duration::from_millis(500);
 /// Characters a paste can fill the filter up to: enough for a long path. The rest is
 /// dropped. It would match nothing, and with a whole document in the filter every
 /// frame takes seconds.
-const FILTER_HOLDS: usize = 300;
+pub const FILTER_HOLDS: usize = 300;
 /// Below 1% of a core a process is idle, and ranking idle ones by CPU would
 /// only be ranking noise. They are ordered by memory instead. The same goes for
 /// the GPU.
 pub const IDLE: f64 = 0.01;
 
 pub const INTERVALS_MS: [u64; 6] = [100, 200, 250, 500, 1000, 2000];
+/// Everywhere but in the monitor.
+pub const INTERVAL_MS: u64 = 250;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
@@ -51,10 +54,19 @@ pub enum Sort {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
+    /// The machine at a glance, as btop shows it.
+    Monitor,
     /// Who is using what.
     Usage,
     /// How hot it all is.
     Heat,
+}
+
+/// How often there is a new sample, and of what.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pace {
+    pub ms: u64,
+    pub wants: Wants,
 }
 
 /// A part in the temperature pane, or one of its sensors.
@@ -197,12 +209,21 @@ pub enum Action {
     Suspend,
     /// Start lowest and highest temperatures again.
     ForgetExtremes,
-    /// Sample every this many milliseconds.
-    Interval(u64),
+    /// Show another pane.
+    Show(Pane),
     Signal {
         name: Arc<str>,
         targets: Vec<ProcKey>,
         force: bool,
+    },
+    /// From the monitor, where any signal can be sent, to one process at a time.
+    Send {
+        target: ProcKey,
+        signal: i32,
+    },
+    Renice {
+        target: ProcKey,
+        nice: i32,
     },
 }
 
@@ -210,6 +231,7 @@ pub struct App {
     pub host: Host,
     pub view: View,
     pub pane: Pane,
+    pub monitor: Monitor,
     pub heat: HeatList,
     pub rows: Vec<Row>,
     pub sort: Sort,
@@ -247,6 +269,7 @@ impl App {
             host,
             view: View::default(),
             pane: Pane::Usage,
+            monitor: Monitor::default(),
             heat: HeatList::default(),
             rows: Vec::new(),
             sort: Sort::Cpu,
@@ -270,7 +293,58 @@ impl App {
         }
     }
 
+    pub fn pace(&self) -> Pace {
+        match self.pane {
+            Pane::Monitor => self.monitor.pace(),
+            Pane::Usage | Pane::Heat => Pace {
+                ms: self.interval_ms,
+                wants: Wants::default(),
+            },
+        }
+    }
+
+    pub fn audience(&self) -> Audience {
+        match self.pane {
+            Pane::Monitor => self.monitor.audience(),
+            Pane::Usage => Audience::Nobody,
+            Pane::Heat => Audience::Everything,
+        }
+    }
+
+    pub fn takes_mouse(&self) -> bool {
+        self.pane == Pane::Monitor && self.monitor.look.settings.mouse
+    }
+
+    /// Whether there is a clock on the screen that is behind by now.
+    pub fn clock_moved(&mut self) -> bool {
+        self.pane == Pane::Monitor && self.monitor.clock_moved(&self.host)
+    }
+
+    /// When there will be something new to say by the clock on the screen, if it has one.
+    pub fn clock_due(&self) -> Option<Duration> {
+        let shown = self.pane == Pane::Monitor;
+        shown.then(|| self.monitor.clock_due()).flatten()
+    }
+
+    fn go_to(&mut self, pane: Pane) {
+        let before = std::mem::replace(&mut self.pane, pane);
+        if before != pane && (before == Pane::Monitor || pane == Pane::Monitor) {
+            // Nobody goes somewhere else to see what is not moving.
+            self.paused = false;
+            // Rows were not kept up to date meanwhile.
+            self.refresh();
+        }
+    }
+
     pub fn update(&mut self, view: View, now: Instant) {
+        let shown = self.pane == Pane::Monitor;
+        let host = &self.host;
+        self.monitor.update(Seen { view: &view, host }, shown, now);
+        if shown {
+            // What it knows of the apps is too little to rank them by.
+            self.view = view;
+            return;
+        }
         if self.paused {
             return;
         }
@@ -300,6 +374,7 @@ impl App {
     /// Called when a frame has reached the terminal: not before that can anybody have
     /// read what it asks.
     pub fn drawn(&mut self, now: Instant) {
+        self.monitor.drawn(now);
         if let Some(c) = &mut self.confirm {
             let painted = std::mem::take(&mut c.painted);
             c.seen = c.seen.or(Some(now)).filter(|_| painted);
@@ -549,7 +624,13 @@ impl App {
                 if let Some(c) = &mut self.confirm {
                     c.seen = None; // the shell takes the screen
                 }
+                self.monitor.covered();
                 return Action::Suspend;
+            }
+            _ if self.pane == Pane::Monitor => {
+                let (view, host) = (&self.view, &self.host);
+                let action = self.monitor.key(key, now, Seen { view, host });
+                return self.follow(action);
             }
             _ if ctrl => return Action::None,
             _ => {}
@@ -612,11 +693,18 @@ impl App {
         // The same in both panes.
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('t') | KeyCode::Tab => {
-                self.pane = match self.pane {
-                    Pane::Usage => Pane::Heat,
+            KeyCode::Char('t') => {
+                self.go_to(match self.pane {
                     Pane::Heat => Pane::Usage,
-                };
+                    _ => Pane::Heat,
+                });
+                return Action::None;
+            }
+            KeyCode::Tab => {
+                self.go_to(match self.pane {
+                    Pane::Usage => Pane::Heat,
+                    _ => Pane::Monitor,
+                });
                 return Action::None;
             }
             KeyCode::Char(' ') => {
@@ -628,8 +716,10 @@ impl App {
                 self.help_at = 0;
                 return Action::None;
             }
-            KeyCode::Char('+' | '=') => return self.change_interval(false),
-            KeyCode::Char('-') => return self.change_interval(true),
+            KeyCode::Char(c @ ('+' | '=' | '-')) => {
+                self.change_interval(c == '-');
+                return Action::None;
+            }
             _ => {}
         }
         if self.pane == Pane::Heat {
@@ -674,11 +764,34 @@ impl App {
         Action::None
     }
 
+    /// The monitor can only ask for another pane to be shown.
+    fn follow(&mut self, action: Action) -> Action {
+        match action {
+            Action::Show(pane) => {
+                self.go_to(pane);
+                Action::None
+            }
+            action => action,
+        }
+    }
+
+    /// Nothing if nothing comes of it. `now` is when it was read.
+    pub fn mouse(&mut self, mouse: MouseEvent, now: Instant) -> Option<Action> {
+        if self.pane != Pane::Monitor {
+            return None;
+        }
+        let (view, host) = (&self.view, &self.host);
+        let action = self.monitor.mouse(mouse, now, Seen { view, host })?;
+        Some(self.follow(action))
+    }
+
     /// Text is for the filter while that is being typed, and means nothing elsewhere.
     /// A line break in it is dropped like any control character: it is not the enter
     /// key, or the rest of the text would be taken for commands.
     pub fn paste(&mut self, text: &str) {
-        if self.typing {
+        if self.pane == Pane::Monitor {
+            self.monitor.paste(&clean(text));
+        } else if self.typing {
             let room = FILTER_HOLDS.saturating_sub(self.filter.chars().count());
             self.filter.extend(clean(text).chars().take(room));
             self.refresh();
@@ -700,7 +813,7 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => list.set_open(Some(false), heat),
             KeyCode::Char('r') => return Action::ForgetExtremes,
             // One layer at a time, as in the other pane.
-            KeyCode::Esc if list.selected.take().is_none() => self.pane = Pane::Usage,
+            KeyCode::Esc if list.selected.take().is_none() => self.go_to(Pane::Usage),
             _ => {}
         }
         Action::None
@@ -713,19 +826,13 @@ impl App {
         self.refresh();
     }
 
-    fn change_interval(&mut self, slower: bool) -> Action {
+    fn change_interval(&mut self, slower: bool) {
         let next = if slower {
             INTERVALS_MS.iter().find(|&&ms| ms > self.interval_ms)
         } else {
             INTERVALS_MS.iter().rev().find(|&&ms| ms < self.interval_ms)
         };
-        match next {
-            Some(&ms) => {
-                self.interval_ms = ms;
-                Action::Interval(ms)
-            }
-            None => Action::None,
-        }
+        self.interval_ms = next.copied().unwrap_or(self.interval_ms);
     }
 }
 
@@ -826,6 +933,7 @@ pub mod tests {
                     cores: (0..12).collect(),
                 },
             ],
+            core_ids: Vec::new(),
             boot: SystemTime::now() - Duration::from_secs(1_900_000),
             is_root: false,
             sees_everything: true,
@@ -850,6 +958,8 @@ pub mod tests {
             disk: Some(0.0),
             withheld: PerFigure::default(),
             exited: false,
+            facts: crate::sys::Facts::default(),
+            cpu_ns: None,
         }
     }
 
@@ -1417,15 +1527,19 @@ pub mod tests {
     #[test]
     fn the_pace_has_a_fastest_and_a_slowest_step() {
         let mut a = app(vec![]);
-        let faster = |a: &mut App| press(a, KeyCode::Char('+'));
-        assert_eq!(faster(&mut a), Action::Interval(200));
-        assert_eq!(faster(&mut a), Action::Interval(100));
-        assert_eq!(faster(&mut a), Action::None);
+        let pressed = |a: &mut App, c| {
+            press(a, KeyCode::Char(c));
+            a.interval_ms
+        };
+        let faster = |a: &mut App| pressed(a, '+');
+        assert_eq!(faster(&mut a), 200);
+        assert_eq!(faster(&mut a), 100);
+        assert_eq!(faster(&mut a), 100);
         a.interval_ms = 1500; // from the command line
-        assert_eq!(press(&mut a, KeyCode::Char('-')), Action::Interval(2000));
-        assert_eq!(press(&mut a, KeyCode::Char('-')), Action::None);
+        assert_eq!(pressed(&mut a, '-'), 2000);
+        assert_eq!(pressed(&mut a, '-'), 2000);
         a.interval_ms = 1500;
-        assert_eq!(faster(&mut a), Action::Interval(1000));
+        assert_eq!(faster(&mut a), 1000);
     }
 
     #[test]
