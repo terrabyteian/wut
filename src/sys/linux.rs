@@ -1678,24 +1678,28 @@ mod tests {
         let mut c = Collector::new().unwrap();
         assert!(!c.host().clusters.iter().any(|k| k.cores.is_empty()));
         let me = std::process::id() as i32;
+        // The other tests go on working while a sample is taken, in this same process. So
+        // this is what the system says before, what the sample says, and the system again.
         let cpu = |c: &mut Collector| {
+            let from = unix::own_cpu_ns();
             let s = c.sample().unwrap();
             let p = s.procs.into_iter().find(|p| p.key.pid == me).unwrap();
             assert_eq!(p.key.start_us, started(me).unwrap());
             assert!(p.usage.unwrap().footprint > 0 && p.footing == Footing::Sure);
-            p.usage.unwrap().cpu_ns
+            [from, p.usage.unwrap().cpu_ns, unix::own_cpu_ns()].map(|ns| ns as f64)
         };
-        let before = (cpu(&mut c), unix::own_cpu_ns());
+        let before = cpu(&mut c);
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(400) {
             std::hint::black_box(0);
         }
-        let ours = (cpu(&mut c) - before.0) as f64;
-        let posix = (unix::own_cpu_ns() - before.1) as f64;
+        let after = cpu(&mut c);
+        let ours = after[1] - before[1];
+        let (least, most) = (after[0] - before[2], after[2] - before[0]);
         // Clock ticks are 10 ms.
         assert!(
-            (ours - posix).abs() < 5e7,
-            "/proc says {ours} ns, getrusage says {posix} ns"
+            (least - 5e7..most + 5e7).contains(&ours),
+            "/proc says {ours} ns, getrusage says {least} to {most} ns"
         );
     }
 }
