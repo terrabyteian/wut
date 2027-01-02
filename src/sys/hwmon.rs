@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::nvml::Nvml;
-use super::{Fan, Kind, Part, Sensors, Spot};
+use super::{Audience, Fan, Kind, Part, Sensors, Spot};
 use crate::identity::clean;
 
 /// An input that is not connected reads as something no part survives, or as
@@ -218,13 +218,18 @@ impl Thermometer {
         }
     }
 
-    /// `seen`: whether anybody is looking.
-    pub fn read(&mut self, seen: bool) -> Sensors {
+    pub fn read(&mut self, audience: Audience) -> Sensors {
+        let main = audience == Audience::Main;
+        let wanted = |c: &&Chip| match audience {
+            Audience::Nobody => !c.disturbed,
+            Audience::Main => matches!(c.kind, Kind::Cpu | Kind::Gpu),
+            Audience::Everything => true,
+        };
         let processor = self.energy.as_mut().and_then(Energy::watts);
         let parts: Vec<Part> = self
             .chips
             .iter()
-            .filter(|c| seen || !c.disturbed)
+            .filter(wanted)
             .filter_map(|c| {
                 let spots = c.sensors.iter().filter_map(|s| {
                     let celsius = degrees(&s.file).filter(|c| PLAUSIBLE.contains(c))?;
@@ -249,7 +254,8 @@ impl Thermometer {
         parts.sort_by_key(|p| p.kind);
         // An empty header reads 0 for ever, like a fan that stands still. Only one
         // that says what it is for is worth a line then.
-        let fans = self.fans.iter().filter_map(|f| {
+        // An NVIDIA card takes longer to say how fast its fan turns than all the rest.
+        let fans = self.fans.iter().filter(|_| !main).filter_map(|f| {
             let rpm = number(&f.now)?;
             let numbered = f.name.strip_prefix("fan ").is_some();
             (rpm > 0.0 || !numbered).then(|| Fan {
@@ -259,8 +265,14 @@ impl Thermometer {
             })
         });
         Sensors {
-            fans: self.nvidia.iter().flat_map(Nvml::fans).chain(fans).collect(),
-            missing: parts.is_empty().then_some(
+            fans: self
+                .nvidia
+                .iter()
+                .filter(|_| !main)
+                .flat_map(Nvml::fans)
+                .chain(fans)
+                .collect(),
+            missing: (parts.is_empty() && !main).then_some(
                 "Linux reports no temperature sensors here, as is usual in a virtual machine or container.",
             ),
             parts,
@@ -363,7 +375,7 @@ mod tests {
                 ("hwmon/hwmon3/fan2_input", "812\n"),
             ],
         );
-        let s = Thermometer::at(&sys.0).read(true);
+        let s = Thermometer::at(&sys.0).read(Audience::Everything);
         let names: Vec<_> = s.parts.iter().map(|p| &*p.name).collect();
         assert_eq!(
             names,
@@ -402,8 +414,10 @@ mod tests {
             ],
         );
         let mut t = Thermometer::at(&sys.0);
-        let mut parts = |seen| t.read(seen).parts.len();
-        assert_eq!((parts(false), parts(true)), (1, 2));
+        let mut parts = |audience| t.read(audience).parts.len();
+        assert_eq!(parts(Audience::Nobody), 1);
+        assert_eq!(parts(Audience::Main), 1);
+        assert_eq!(parts(Audience::Everything), 2);
     }
 
     #[test]
@@ -417,15 +431,15 @@ mod tests {
                 ("thermal/thermal_zone1/temp", "40000\n"),
             ],
         );
-        let s = Thermometer::at(&sys.0).read(true);
+        let s = Thermometer::at(&sys.0).read(Audience::Everything);
         assert_eq!((s.parts.len(), s.parts[0].sensors.len()), (1, 1));
         assert_eq!(s.parts[0].sensors[0].celsius, 48.312);
     }
 
     #[test]
     fn no_sensors_is_said_and_not_an_error() {
-        let s = Thermometer::at(Path::new("/nonexistent")).read(true);
+        let s = Thermometer::at(Path::new("/nonexistent")).read(Audience::Everything);
         assert!(s.parts.is_empty() && s.missing.is_some());
-        Thermometer::new().read(true); // and this machine is no problem either
+        Thermometer::new().read(Audience::Everything); // and this machine is no problem either
     }
 }

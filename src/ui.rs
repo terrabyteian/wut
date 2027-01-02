@@ -22,6 +22,7 @@ use crate::fast::Map;
 use crate::format::{bytes, decimal, duration, percent};
 use crate::heat::degrees;
 use crate::model::{Group, Tone};
+use crate::monitor;
 use crate::origin::Mix;
 use crate::screen::{columns, put};
 use crate::sys::{Pressure, WORDS};
@@ -79,6 +80,11 @@ pub fn draw(f: &mut Buffer, app: &mut App) {
     let area = f.area;
     if area.is_empty() {
         return; // a terminal that has not been given a size yet
+    }
+    if app.pane == Pane::Monitor {
+        let (view, host) = (&app.view, &app.host);
+        monitor::draw(f, &mut app.monitor, monitor::Seen { view, host });
+        return;
     }
     if area.width < 30 || area.height < 6 {
         "wut needs at least 30×6".render(area, f);
@@ -492,7 +498,8 @@ fn push_right(spans: &mut Vec<Span<'static>>, right: Vec<Span<'static>>, width: 
 fn remarks(app: &App) -> Vec<Span<'static>> {
     let own;
     let verdict = match app.pane {
-        Pane::Usage => &app.view.verdict,
+        // The monitor draws itself, and has no such line.
+        Pane::Usage | Pane::Monitor => &app.view.verdict,
         Pane::Heat => {
             own = app.view.heat.verdict(&app.view.groups);
             &own
@@ -1425,6 +1432,7 @@ fn keys(app: &App, width: usize, rows: usize, narrow: bool) -> Vec<Line<'static>
     let heat = [
         ("q", "quit"),
         ("t", "usage"),
+        ("tab", "monitor"),
         ("?", "help"),
         ("↑↓", "select"),
         ("enter", if narrow { "sensors" } else { "every sensor" }),
@@ -1475,7 +1483,7 @@ fn keys(app: &App, width: usize, rows: usize, narrow: bool) -> Vec<Line<'static>
     ];
     let keys = match app.pane {
         Pane::Usage if narrow => &narrow_usage[..],
-        Pane::Usage => &usage[..],
+        Pane::Usage | Pane::Monitor => &usage[..],
         Pane::Heat => &heat[..],
     };
     let mut lines = vec![Vec::new()];
@@ -1718,7 +1726,8 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("↑ ↓  j k", "select"),
             ("enter  ← →", "show or hide every sensor of a part"),
             ("r", "start low and high again from now"),
-            ("t  tab", "back to who is using what"),
+            ("t", "back to who is using what"),
+            ("tab", "on to the monitor"),
             ("space", "freeze the screen"),
         ][..]
     } else {
@@ -1738,7 +1747,8 @@ fn draw_help(f: &mut Buffer, app: &mut App) {
             ("/", "filter by name, arguments, user or pid"),
             ("c  g  m  d", "rank by CPU, GPU, memory or disk"),
             ("a", "one row per app, or per process"),
-            ("t  tab", "temperatures, fans and power"),
+            ("t", "temperatures, fans and power"),
+            ("tab", "the same, and then the monitor"),
             ("space", "freeze the screen"),
             ("+  -", "refresh faster or slower"),
             ("esc", "drop the selection, then the filter"),
@@ -2041,7 +2051,7 @@ pub mod tests {
             let mut a = demo();
             press(&mut a, KeyCode::Char('?'));
             let mut seen = screen(&mut a, w, h).concat();
-            for _ in 0..60 {
+            for _ in 0..90 {
                 if !seen.contains("↓ more") {
                     break;
                 }

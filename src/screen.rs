@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -25,6 +26,8 @@ pub struct Screen {
     terminal: CrosstermBackend<BufWriter<Stdout>>,
     shown: Buffer,
     next: Buffer,
+    /// Whether the terminal reports what the mouse does.
+    mouse: bool,
 }
 
 /// Seconds between asking wut to end and ending it. All it has left to write then is the
@@ -38,8 +41,13 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// The settings of the terminal before wut, and where to set them.
 static BEFORE: AtomicPtr<(libc::c_int, libc::termios)> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Makes the terminal report clicks, the wheel, and where a pressed button goes. Not
+/// every move as `EnableMouseCapture` does: that is a lot to read for nothing.
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
+
 /// What `leave` writes, after the end of the colors of a frame that was cut off.
-const LEAVE: &[u8] = b"\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h";
+const LEAVE: &[u8] = b"\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1049l\x1b[?25h";
 
 /// Notes the settings that crossterm is about to change, because a signal handler cannot
 /// ask it to put them back.
@@ -162,7 +170,13 @@ fn enter() -> io::Result<()> {
 /// and when the terminal is gone, that fails too.
 fn leave() -> io::Result<()> {
     let settings = disable_raw_mode();
-    execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show)?;
+    execute!(
+        stdout(),
+        Print(MOUSE_OFF),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    )?;
     settings
 }
 
@@ -191,12 +205,25 @@ impl Screen {
             terminal: CrosstermBackend::new(out),
             shown: Buffer::default(),
             next: Buffer::default(),
+            mouse: false,
         })
+    }
+
+    /// While wut has the mouse, selecting text takes the shift key. So it only does
+    /// where there is something to click on.
+    pub fn take_mouse(&mut self, take: bool) -> io::Result<()> {
+        if take != self.mouse {
+            self.mouse = take;
+            let change = if take { MOUSE_ON } else { MOUSE_OFF };
+            execute!(stdout(), Print(change))?;
+        }
+        Ok(())
     }
 
     /// Hands the terminal back to the shell until it resumes us.
     pub fn suspend(&mut self) -> io::Result<()> {
         leave()?;
+        self.mouse = false;
         stop_here();
         enter()?;
         self.next = Buffer::default(); // so that all of it is drawn again
@@ -218,6 +245,27 @@ impl Screen {
         self.next.reset();
         Ok(())
     }
+
+    /// Draws a few cells again, for when nothing else on the screen has changed. What is
+    /// there before and after has to be plain.
+    pub fn redraw(&mut self, area: Rect, paint: impl FnOnce(&mut Buffer)) -> io::Result<()> {
+        if area.intersection(self.shown.area) != area {
+            return Ok(()); // the terminal has shrunk, and all of it is about to be drawn
+        }
+        let mut part = Buffer::empty(area);
+        paint(&mut part);
+        let mut changed = Vec::new();
+        for (i, cell) in part.content.iter().enumerate() {
+            let (x, y) = part.pos_of(i);
+            let shown = &mut self.shown[(x, y)];
+            if shown != cell {
+                shown.clone_from(cell);
+                changed.push((x, y, cell));
+            }
+        }
+        self.terminal.draw(changed.into_iter())?;
+        Backend::flush(&mut self.terminal)
+    }
 }
 
 impl Drop for Screen {
@@ -229,7 +277,7 @@ impl Drop for Screen {
     }
 }
 
-fn size() -> io::Result<Rect> {
+pub fn size() -> io::Result<Rect> {
     // SAFETY: zeroed is valid for winsize, and the pointer is to a local.
     let (rc, s) = unsafe {
         let mut s: libc::winsize = std::mem::zeroed();
@@ -246,9 +294,10 @@ fn size() -> io::Result<Rect> {
 
 /// Characters that take one column and never combine with a neighbour: nearly
 /// everything wut draws. Anything else goes the long way round.
-fn is_plain(c: char) -> bool {
+pub fn is_plain(c: char) -> bool {
     matches!(c, ' '..='~' | '°' | '·' | '×' | '–' | '…' | '“' | '”' | '←'..='↓' | '▾'
-        | '\u{2500}'..='\u{259f}')
+        | '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '■' | '▲' | '▼' | '↵'
+        | '¹' | '²' | '³' | '⁰' | '⁴'..='⁹')
 }
 
 /// Columns `s` takes.
@@ -336,7 +385,8 @@ mod tests {
     #[test]
     fn giving_up_writes_what_leaving_does() {
         let mut left = Vec::new();
-        crossterm::queue!(left, DisableBracketedPaste, LeaveAlternateScreen, Show).unwrap();
+        let off = Print(MOUSE_OFF);
+        crossterm::queue!(left, off, DisableBracketedPaste, LeaveAlternateScreen, Show).unwrap();
         assert_eq!(LEAVE, [b"\x1b[0m", left.as_slice()].concat());
     }
 

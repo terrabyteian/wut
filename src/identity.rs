@@ -15,6 +15,11 @@ pub struct Identity {
     pub name: Arc<str>,
     /// Its arguments.
     pub detail: Arc<str>,
+    /// What the kernel calls it, which is the first 15 bytes of its name or whatever it
+    /// has chosen.
+    pub comm: Arc<str>,
+    /// How it was started, as it was started.
+    pub command: Arc<str>,
     pub path: String,
     /// What tells it from another program of the same name, see `place`. As the system
     /// gave it, so not for the screen. Empty if that is not known.
@@ -40,6 +45,29 @@ pub struct Raw<'a> {
 /// Arguments can take megabytes. Nobody reads this many bytes of them, and they
 /// would be copied for every frame.
 const DETAIL: usize = 4096;
+
+/// Programs get started with whole scripts as an argument. This much is more than a
+/// line of any screen.
+const COMMAND: usize = 1000;
+
+/// All arguments in one line, from the name of the program on.
+pub fn command(args: &[String]) -> String {
+    let mut out = String::new();
+    for arg in args {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let space = |c: char| if c.is_control() { ' ' } else { c };
+        out.extend(arg.chars().map(space).filter(|c| !is_hidden(*c)));
+        if out.len() > COMMAND {
+            let cut = (0..=COMMAND).rev().find(|&i| out.is_char_boundary(i));
+            out.truncate(cut.unwrap_or(0));
+            break;
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
 
 /// Returns `(group, name, detail)`.
 pub fn describe(raw: &Raw) -> (String, String, String) {

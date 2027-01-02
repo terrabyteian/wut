@@ -1,13 +1,14 @@
-//! The command line. Three flags do not need a library, which was a third of the
+//! The command line. A few flags do not need a library, which was a third of the
 //! program.
 
 use std::ops::RangeInclusive;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Args {
-    /// Milliseconds between refreshes.
-    pub interval: u64,
+    /// Milliseconds between refreshes, if they are to be the same in every view.
+    pub interval: Option<u64>,
     pub once: bool,
+    pub apps: bool,
     pub temperatures: bool,
 }
 
@@ -26,9 +27,11 @@ What is my machine doing, and who is responsible?
 Usage: wut [OPTIONS]
 
 Options:
-  -i, --interval <MS>  Milliseconds between refreshes, 50 to 10000 [default: 250]
+  -i, --interval <MS>  Milliseconds between refreshes, 50 to 10000 [default: 250,
+                       or what btop is set to in the view that looks like it]
       --once           Measure for three seconds, print one plain-text report and exit
-  -t, --temperatures   Start with temperatures, fans and power (`t` switches)
+  -a, --apps           Start with who is using what, summed up by app
+  -t, --temperatures   Start with temperatures, fans and power
   -h, --help           Print help
   -V, --version        Print version
 ";
@@ -36,8 +39,9 @@ Options:
 /// `args` is what comes after the name of the program.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Request, String> {
     let mut out = Args {
-        interval: 250,
+        interval: None,
         once: false,
+        apps: false,
         temperatures: false,
     };
     let mut rest = args.into_iter();
@@ -58,6 +62,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Request, String> 
                 "h" | "--help" if value.is_none() => return Ok(Request::Help),
                 "V" | "--version" if value.is_none() => return Ok(Request::Version),
                 "t" | "--temperatures" if value.is_none() => out.temperatures = true,
+                "a" | "--apps" if value.is_none() => out.apps = true,
                 "--once" if value.is_none() => out.once = true,
                 "i" | "--interval" => {
                     let attached = Some(more.trim_start_matches('=')).filter(|m| !m.is_empty());
@@ -67,10 +72,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Request, String> 
                         .or_else(|| rest.next())
                         .ok_or("--interval needs a number of milliseconds")?;
                     let number = text.parse().ok().filter(|n| INTERVAL.contains(n));
-                    out.interval = number.ok_or_else(|| {
+                    out.interval = Some(number.ok_or_else(|| {
                         let (from, to) = (INTERVAL.start(), INTERVAL.end());
                         format!("--interval must be {from} to {to} milliseconds, not {text:?}")
-                    })?;
+                    })?);
                     more = "";
                 }
                 _ => return Err(format!("unexpected argument {arg:?}")),
@@ -98,18 +103,28 @@ mod tests {
             Ok(Request::Run(Args {
                 interval,
                 once,
+                apps: false,
                 temperatures,
             }))
         };
         for (line, want) in [
-            ("", run(250, false, false)),
-            ("--once", run(250, true, false)),
-            ("-t --interval 100", run(100, false, true)),
-            ("--interval=100 --temperatures", run(100, false, true)),
-            ("-i 50", run(50, false, false)),
-            ("-i10000", run(10_000, false, false)),
-            ("-i=300", run(300, false, false)),
-            ("-ti100 --once", run(100, true, true)),
+            ("", run(None, false, false)),
+            ("--once", run(None, true, false)),
+            ("-t --interval 100", run(Some(100), false, true)),
+            ("--interval=100 --temperatures", run(Some(100), false, true)),
+            ("-i 50", run(Some(50), false, false)),
+            ("-i10000", run(Some(10_000), false, false)),
+            ("-i=300", run(Some(300), false, false)),
+            ("-ti100 --once", run(Some(100), true, true)),
+            (
+                "-a",
+                Ok(Request::Run(Args {
+                    interval: None,
+                    once: false,
+                    apps: true,
+                    temperatures: false,
+                })),
+            ),
             ("-t -h", Ok(Request::Help)),
             ("--help", Ok(Request::Help)),
             ("-V", Ok(Request::Version)),
